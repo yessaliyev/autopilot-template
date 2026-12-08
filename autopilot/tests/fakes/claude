@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Фейковый claude -p для самотестов: делает работу шага по сценарию FAKE_SCENARIO (JSON)."""
+import json, os, re, subprocess, sys
+from pathlib import Path
+
+prompt = sys.stdin.read()
+state = Path(os.environ["FAKE_STATE"])
+state.mkdir(parents=True, exist_ok=True)
+with open(state / "claude-argv.log", "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\n")
+role, plan, task = os.environ["AUTOPILOT_STEP"], os.environ["AUTOPILOT_PLAN"], os.environ.get("AUTOPILOT_TASK", "")
+scenario = json.loads(Path(os.environ["FAKE_SCENARIO"]).read_text()).get("claude", {})
+key = f"{role}:{task}" if f"{role}:{task}" in scenario else role
+counter = state / f"claude-{key}.n"
+n = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(n + 1))
+seq = scenario.get(key, [])
+action = seq[n] if n < len(seq) else "ok"
+
+
+def git(*a):
+    subprocess.run(["git", *a], check=True, capture_output=True)
+
+
+def emit(text, is_error=False):
+    print(json.dumps({"type": "system", "subtype": "init"}))
+    print(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Bash", "input": {"command": f"fake {role} {action}"}}]}}))
+    print(json.dumps({"type": "result", "is_error": is_error, "result": text, "total_cost_usd": 0.01}))
+
+
+if action == "fail":
+    print("boom", file=sys.stderr)
+    sys.exit(1)
+if action == "limit":
+    emit("Claude usage limit reached", is_error=True)
+    sys.exit(1)
+if action == "owner":
+    emit("не могу решить\nOWNER: какой формат приветствия?")
+    sys.exit(0)
+if action == "noop":
+    emit("ничего не сделал")
+    sys.exit(0)
+
+ids = re.findall(r"^\s*BLOCKER\s+([^\s:\[]+)\s*(?:\[repeat\]\s*)?:", prompt, re.M)
+plan_file = f"docs/plans/{plan}.md"
+if role == "plan":
+    Path("docs/plans").mkdir(parents=True, exist_ok=True)
+    Path(plan_file).write_text(f"""# {plan} — тестовый план
+Цель: проверить автопилот
+
+## Interfaces
+def greet(name: str) -> str
+
+## Tasks
+### {plan}-T01 — Первая задача
+Depends: —
+Files:
+- create src/T01.txt
+Tests: | Случай | Дано | Ожидание |
+Accept: `make verify`
+
+### {plan}-T02 — Вторая задача
+Depends: {plan}-T01
+Files:
+- create src/T02.txt
+Accept: `make verify`
+""")
+    git("add", plan_file)
+    git("commit", "-q", "-m", f"{plan}: план", "-m", f"Plan: {plan}")
+elif role == "task":
+    Path("src").mkdir(exist_ok=True)
+    Path(f"src/{task}.txt").write_text(task + "\n")
+    paths = [f"src/{task}.txt"]
+    if action == "red":
+        Path("RED").write_text("x")
+        paths.append("RED")
+    git("add", *paths)
+    git("commit", "-q", "-m", f"{task}: сделано", "-m", f"Task: {task}")
+    if action == "dirty":
+        Path("leftover.txt").write_text("x")
+elif role in ("fix", "fix-plan"):
+    if action == "reject":
+        for i in ids:
+            subprocess.run([sys.executable, "autopilot/drive.py", "reject", plan, i, "--reason", "неверно"], check=True,
+                           capture_output=True)
+    elif ids:
+        target = plan_file if role == "fix-plan" else "fixes.txt"
+        with open(target, "a") as fh:
+            fh.write("\n".join(ids) + "\n")
+        git("add", target)
+        git("commit", "-q", "-m", f"{plan}: починка", "-m", "\n".join(f"Fix: {i}" for i in ids))
+elif role == "fix-ci":
+    if Path("RED").exists():
+        git("rm", "-q", "RED")
+    else:
+        Path("ci-fix.txt").write_text("x")
+        git("add", "ci-fix.txt")
+    git("commit", "-q", "-m", f"{plan}: починка CI", "-m", "Fix: ci")
+emit(f"сделано: {role} {task}")

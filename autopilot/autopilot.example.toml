@@ -1,0 +1,76 @@
+# Автопилот: настройки и дорожная карта. Скопируйте в корень проекта как autopilot.toml.
+# Сессии автопилота этот файл не правят — только владелец.
+
+[project]
+name = "my-project"
+main_branch = "main"
+spec = "docs/spec.md"                   # ТЗ / спека — источник правды
+norms = "docs/autopilot/norms.md"       # нормы проекта: подставляются во все шаги
+plans_dir = "docs/plans"
+open_questions = "docs/open-questions.md"
+review_exceptions = "docs/review-exceptions.md"
+# worktree = "../my-project-plan"       # по умолчанию ../<имя каталога>-plan
+
+[git]
+remote = "origin"
+push = false                            # true — пушить ветки планов и main (нужно для ci.mode = "github")
+
+[ci]
+mode = "local"                          # local — команда ниже в worktree; github — Actions на SHA; none — без CI
+local_command = "make verify"
+workflow = ""                           # github: имя workflow; пусто — все прогоны на SHA
+timeout_min = 45
+red_in_row = 3
+
+[claude]
+model = "claude-opus-5-5"
+effort = { plan = "xhigh", "fix-plan" = "high", task = "xhigh", fix = "xhigh", "fix-ci" = "xhigh" }
+timeout_min = { task = 180, fix = 120, "fix-ci" = 120, default = 60 }
+# config_dir = "~/.claude-work"         # другой аккаунт Claude; пусто — как у обычной команды claude
+
+[codex]
+model = "gpt-6.1-sol"
+effort = "high"
+timeout_min = 60
+
+[review]
+plan = true                             # Codex ревьюит план до первой задачи
+kinds = ["review"]                      # ревью границы плана; свои виды — docs/autopilot/steps/<вид>.md
+max_rounds = 3
+max_repeats = 2
+
+[limits]
+fails_in_row = 3
+sessions_per_step = 4
+sessions_per_task = 3
+no_progress = 2
+limit_wait_min = 15
+limit_wait_max_h = 24
+plan_max_tasks = 15
+plan_max_kb = 60
+
+[notify]
+command = ""                            # например "scripts/tg-notify.sh"; пусто — уведомление macOS
+
+# --- Дорожная карта: порядок = порядок исполнения -----------------------------------------------
+
+[[milestones]]
+id = "M0"
+title = "Фундамент"
+interactive = true                      # делает человек; закрыть: git tag -a M0-done -m "…"
+
+[[milestones]]
+id = "M1"
+title = "Первая фича"
+
+[[milestones.plans]]
+id = "M1-P1"
+title = "Домен и API"
+spec = "§2"
+goal = """
+Что должно работать по итогам плана — 2–5 строк.
+"""
+criteria = [
+  "M1-01: …",
+  "M1-02: …",
+]

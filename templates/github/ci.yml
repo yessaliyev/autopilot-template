@@ -1,0 +1,16 @@
+# Пример CI для ci.mode = "github": драйвер пушит plan/<план> и ждёт прогон на точном SHA.
+# Положите в .github/workflows/ci.yml; имя job = required check в защите ветки main.
+name: ci
+on:
+  push:
+    branches: [main, "plan/**"]
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest            # или [self-hosted, macOS, ARM64] — свой раннер на Mac
+    steps:
+      - uses: actions/checkout@v4
+      - run: make verify              # ровно make-цель: без || true и continue-on-error

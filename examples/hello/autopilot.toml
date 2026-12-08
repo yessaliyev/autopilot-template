@@ -1,0 +1,58 @@
+[project]
+name = "todo"
+main_branch = "main"
+spec = "docs/spec.md"
+norms = "docs/autopilot/norms.md"
+
+[git]
+push = false
+
+[ci]
+mode = "local"
+local_command = "make verify"
+
+[claude]
+model = "claude-opus-5-5"
+effort = { plan = "high", "fix-plan" = "high", task = "high", fix = "high", "fix-ci" = "high" }
+
+[codex]
+model = "gpt-6.1-sol"
+effort = "high"
+
+[review]
+plan = true
+kinds = ["review"]
+
+[[milestones]]
+id = "M0"
+title = "Скелет проекта"
+interactive = true
+
+[[milestones]]
+id = "M1"
+title = "Список задач"
+
+[[milestones.plans]]
+id = "M1-P1"
+title = "Хранилище и add/list"
+spec = "§2, §3 (add, list)"
+goal = """
+Хранилище JSON по §2 (атомарная запись, повреждённый файл) и команды add, list, list --all.
+"""
+criteria = [
+  "M1-01: add создаёт задачу с растущим id и выводит #<id> <title>; ошибки title — код 2",
+  "M1-02: list и list --all выводят задачи в формате §3, пустой список — «пусто»",
+  "M1-03: запись атомарная; повреждённый файл — ошибка и код 2 без перезаписи",
+]
+
+[[milestones.plans]]
+id = "M1-P2"
+title = "done и rm"
+spec = "§3 (done, rm)"
+goal = """
+Команды done и rm с кодами ошибок по §3.
+"""
+criteria = [
+  "M1-04: done отмечает задачу; повторный done без ошибки; нет задачи — код 1",
+  "M1-05: rm удаляет задачу, id не переиспользуется; нет задачи — код 1",
+]
