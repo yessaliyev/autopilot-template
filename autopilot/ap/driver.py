@@ -194,9 +194,11 @@ class Driver:
         reopens = self.ledger.all("reopen", plan=plan, stage=stage)
         reopened_round = max((x["round"] for x in reopens), default=0)
         rv = self.cfg.review
-        blocker_rounds = sum(1 for x in recs if x["verdict"] == "blockers")
+        last_pass = max((i for i, x in enumerate(recs) if x["verdict"] == "passed"), default=-1)
+        since = recs[last_pass + 1:]   # после passed (новый дифф: sync, record, ручная правка) счёт раундов заново
+        blocker_rounds = sum(1 for x in since if x["verdict"] == "blockers")
         streak = 0
-        for x in reversed(recs):
+        for x in reversed(since):
             if x["round"] <= reopened_round or not x.get("repeats"):
                 break
             streak += 1
@@ -233,6 +235,8 @@ class Driver:
         """push: локальный main впереди remote или тег не опубликован → publish; разошлись → владелец."""
         if not self.push:
             return None
+        if self.remote_tags is None:
+            self.cached_remote_tags()
         local, remote = gitx.sha(self.root, self.main), gitx.sha(self.root, f"{self.remote}/{self.main}")
         if remote is None or (local != remote and gitx.is_ancestor(self.root, remote, local)):
             return State("publish")
@@ -255,6 +259,17 @@ class Driver:
         out = gitx.git(self.root, "ls-remote", "--tags", self.remote)
         self.remote_tags = {ln.split("refs/tags/", 1)[1].removesuffix("^{}") for ln in out.splitlines()
                             if "refs/tags/" in ln}
+        self.save_remote_tags()
+
+    def save_remote_tags(self) -> None:
+        proc.write_atomic(self.state / "remote-tags.json", json.dumps(sorted(self.remote_tags or [])))
+
+    def cached_remote_tags(self) -> None:
+        """status/панель без сети: последнее известное состояние remote (пишут preflight, publish, status)."""
+        try:
+            self.remote_tags = set(json.loads((self.state / "remote-tags.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            self.remote_tags = None
 
     # --- вычисление состояния -------------------------------------------------------------------
     def compute(self) -> State:
@@ -293,9 +308,7 @@ class Driver:
         text = self.plan_text(plan)
         if text is None or self.plan_errors(plan, text):
             return S("plan")
-        started = bool(self.done_tasks(plan)) and any(r["verdict"] == "passed" for r in
-                                                      self.ledger.all("review", plan=plan, stage="plan"))
-        if self.cfg.review["plan"] and not started:
+        if self.cfg.review["plan"] and not self.done_tasks(plan):
             # ревью плана — ворота до первой принятой задачи; дальше правки плана идут в дифф ревью кода
             st, rnd, _ = self.stage_status(plan, "plan")
             if st == "stuck":
@@ -370,7 +383,8 @@ class Driver:
             self.fetch_remote_tags()
 
     def run(self, once: bool = False, max_steps: int = 500) -> int:
-        proc.stop_recorded(self.state)
+        for note in proc.stop_recorded(self.state):
+            self.log(note)
         try:
             self.preflight()
         except (Blocked, gitx.GitError) as e:
@@ -378,6 +392,8 @@ class Driver:
             self.block(b, State("preflight"))
             return OWNER
         for _ in range(max_steps):
+            if proc.STOP_EVENT.is_set():
+                raise SystemExit(130)
             st = self.compute()
             if st.step == "done":
                 self.log("Всё закрыто")
@@ -416,7 +432,23 @@ class Driver:
         self.log(f"BLOCKED ({b.kind}): {b.reason} | {b.need}")
         self.notify("Автопилот ждёт владельца", f"{st.plan or st.milestone}: {b.reason}")
 
+    def recover_attempts(self) -> None:
+        """До любого шага (а не только task: review-plan/fix чистят дерево раньше): прерванный откат доводится,
+        незавершённая попытка с грязным деревом откатывается — её «Task:» не засчитывается."""
+        c = self.counters()
+        for task, rec in list(c.get("rollback", {}).items()):
+            st = State("task", plan=rec["plan"], task=task)
+            self.finish_rollback(st, rec["base"], rec["ref"], rec["why"])
+        if not self.wt.exists() or not gitx.dirty(self.wt):
+            return
+        for task, base in list(c.get("task_base", {}).items()):
+            plan = task.rsplit("-T", 1)[0]
+            if gitx.git(self.wt, "symbolic-ref", "-q", "--short", "HEAD", check=False) == self.branch(plan):
+                self.drop_attempt(State("task", plan=plan, task=task), base, "грязное дерево прерванной попытки")
+                return
+
     def execute(self, st: State) -> None:
+        self.recover_attempts()
         fn = {"start": self.do_start, "plan": self.do_plan, "review-plan": self.do_review, "fix-plan": self.do_fix,
               "task": self.do_task, "record": self.do_record, "ci": self.do_ci, "fix-ci": self.do_fix_ci,
               "review": self.do_review, "fix": self.do_fix, "sync": self.do_sync, "merge": self.do_merge,
@@ -567,12 +599,8 @@ class Driver:
 
     def do_task(self, st: State) -> None:
         gitx.ensure_worktree(self.root, self.wt, self.branch(st.plan), self.main)
-        resumed = self.base("task_base", st.task) is not None
         base = self.base("task_base", st.task, gitx.sha(self.wt))
         key = f"task:{st.task}"
-        if resumed and gitx.dirty(self.wt):
-            # прерванная попытка оставила незакоммиченное: её «Task:» не засчитываем — ветку к базе
-            self.drop_attempt(st, base, "грязное дерево прерванной попытки")
         # приёмка после аварии: прошлая сессия закоммитила задачу, а драйвер не успел её принять
         if not gitx.dirty(self.wt) and st.task in gitx.keys(self.wt, f"{base}..HEAD", "Task"):
             self.base("task_base", st.task, pop=True)
@@ -605,9 +633,17 @@ class Driver:
         n = len(self.ledger.all("attempt", task=st.task)) + 1
         ref = f"refs/autopilot/attempts/{st.task}-{n}"
         gitx.git(self.root, "update-ref", ref, head)
+        rec = {"plan": st.plan, "base": base, "ref": ref, "why": why}
+        self.update_counters(lambda c: c.setdefault("rollback", {}).__setitem__(st.task, rec))   # до stash
+        self.finish_rollback(st, base, ref, why)
+
+    def finish_rollback(self, st: State, base: str, ref: str, why: str) -> None:
+        """Идемпотентно: остатки — в stash, ветка — к базе, запись попытки, снятие пометки отката."""
         gitx.tidy(self.wt, st.task)
         gitx.git(self.wt, "reset", "-q", "--hard", base)
-        self.ledger.add("attempt", plan=st.plan, task=st.task, ref=ref, reason=why)
+        if not self.ledger.last("attempt", task=st.task, ref=ref):
+            self.ledger.add("attempt", plan=st.plan, task=st.task, ref=ref, reason=why)
+        self.update_counters(lambda c: c.setdefault("rollback", {}).pop(st.task, None))
         self.log(f"{st.task}: {why} — попытка откатана к базе, коммиты — {ref}, остатки — stash")
 
     def park(self, st: State, base: str, why: str) -> None:
@@ -807,6 +843,7 @@ class Driver:
                                       f"проверьте триггеры на push в {branch} и раннеры, затем make ap-resume")
                     proc.pause(poll)
                     continue
+                first_seen = first_seen or time.time()
                 watch = [r for r in latest.values() if wname(r) in required]   # все workflow с этим именем
             else:
                 if not latest:
@@ -821,7 +858,7 @@ class Driver:
             if stale or any(r["status"] != "completed" for r in watch):
                 proc.pause(poll)
                 continue
-            if not required and time.time() - first_seen < settle:
+            if time.time() - first_seen < settle:   # одноимённый или поздний workflow ещё может стартовать
                 proc.pause(min(poll, settle))
                 continue
             bad = [r for r in watch if r.get("conclusion") not in CI_OK]
@@ -926,6 +963,7 @@ class Driver:
         for tag in self.unpublished_tags():
             gitx.git(self.root, "push", self.remote, f"refs/tags/{tag}")
             self.remote_tags.add(tag)
+            self.save_remote_tags()
             self.ledger.add("tag_pushed", tag=tag)
             self.log(f"тег {tag} опубликован")
         self.history(st.plan or st.milestone, "publish", "ok")

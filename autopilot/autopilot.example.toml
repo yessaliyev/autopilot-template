@@ -19,7 +19,7 @@ push = false                            # true — пушить ветки пл�
 mode = "local"                          # local — команда ниже в worktree; github — Actions на SHA; none — без CI
 local_command = "make verify"
 workflows = []                          # github: обязательные workflow, например ["ci"]; пусто — все прогоны на SHA
-settle_sec = 90                         # github без workflows: ждать поздние прогоны столько секунд
+settle_sec = 90                         # github: после первого прогона ждать поздние (и одноимённые) workflow
 timeout_min = 45
 red_in_row = 3
 

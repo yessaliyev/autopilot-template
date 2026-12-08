@@ -24,7 +24,7 @@ DEFAULTS: dict = {
         "mode": "local",         # local | github | none
         "local_command": "make verify",
         "workflows": [],         # github: обязательные workflow (имена); пусто — все прогоны на SHA после затишья
-        "settle_sec": 90,        # github без workflows: столько ждать новых прогонов после первого замеченного
+        "settle_sec": 90,        # github: столько ждать поздних и одноимённых прогонов после первого замеченного
         "timeout_min": 45,
         "start_timeout_min": 10,
         "red_in_row": 3,

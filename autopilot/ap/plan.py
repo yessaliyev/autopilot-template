@@ -64,6 +64,19 @@ def parse(plan_id: str, text: str) -> Plan:
     return Plan(plan_id, header, interfaces, cards)
 
 
+def _field_lines(body: str, field: str) -> list[str]:
+    """Непустые строки поля-списка: от «<field>:» до следующего поля карточки (пустые строки не обрывают список)."""
+    out, inside = [], False
+    for line in body.splitlines():
+        if inside and FIELD_RE.match(line):
+            break
+        if inside and line.strip():
+            out.append(line.strip())
+        if line.startswith(f"{field}:"):
+            inside = True
+    return out
+
+
 def check(plan_id: str, text: str, max_tasks: int = 15, max_kb: int = 60) -> list[str]:
     """Ошибки формата; пусто — план годен."""
     errs = []
@@ -96,10 +109,9 @@ def check(plan_id: str, text: str, max_tasks: int = 15, max_kb: int = 60) -> lis
                 bad = [t for t in toks if not re.fullmatch(r"\S+-T\d+", t)]
                 if bad or not toks:
                     errs.append(f"{c.id}: «Depends:» — id карточек через запятую или «—», а не {', '.join(bad) or raw!r}")
-        files = re.search(r"^Files:[^\n]*\n((?:[ \t]*-[^\n]*\n?)+)", c.body + "\n", re.M)
-        bad_files = [ln.strip() for ln in (files.group(1).splitlines() if files else [])
-                     if ln.strip() and not re.fullmatch(r"-\s+(create|modify|delete)\s+\S.*", ln.strip())]
-        if "Files" in fields and (not files or bad_files):
+        items = _field_lines(c.body, "Files")
+        bad_files = [ln for ln in items if not re.fullmatch(r"-\s+(create|modify|delete)\s+\S.*", ln)]
+        if "Files" in fields and (not items or bad_files):
             errs.append(f"{c.id}: «Files:» — список строк «- create|modify|delete <путь>»"
                         + (f", а не {bad_files[0]!r}" if bad_files else ""))
         acc = re.search(r"^Accept:[ \t]*(.*)$", c.body, re.M)

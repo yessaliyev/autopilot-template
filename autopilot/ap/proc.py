@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 STOP_EVENT = threading.Event()   # SIGTERM драйвера: прервать ожидания и не начинать новое
@@ -19,10 +20,6 @@ _lock = threading.Lock()
 
 class LockBusy(Exception):
     pass
-
-
-def _start_time(pid: int) -> str:
-    return subprocess.run(("ps", "-o", "lstart=", "-p", str(pid)), capture_output=True, text=True).stdout.strip()
 
 
 def _pg_dir(state: Path) -> Path:
@@ -71,32 +68,53 @@ def stop_running(grace: float = 10) -> None:
             _running.pop(pg, None)
 
 
-def stop_recorded(state: Path) -> None:
+def stop_recorded(state: Path) -> list[str]:
     """Группы сессий прошлого (упавшего) драйвера: state/pgids/<pgid> — остановить, если PID не переиспользован.
     Вызывать только владельцу lock драйвера."""
     d = state / "pgids"
+    notes: list[str] = []
     if not d.exists():
-        return
+        return notes
     for rec in d.iterdir():
-        if rec.name.isdigit() and int(rec.name) > 1:
-            pg = int(rec.name)
-            started = rec.read_text(encoding="utf-8").strip()
-            leader = _start_time(pg)
-            # лидер жив — группа наша, только если время старта совпало (PID не переиспользован);
-            # лидер вышел — пока жив хоть один член группы, её id не может достаться другому процессу
-            if (leader and leader == started) or (not leader and _group_alive(pg)):
-                stop_group(pg, grace=10)
+        if not (rec.name.isdigit() and int(rec.name) > 1):
+            rec.unlink(missing_ok=True)
+            continue
+        pg = int(rec.name)
+        token = rec.read_text(encoding="utf-8").strip()
+        members = _members(pg)
+        # группа наша, только если хоть один её процесс несёт нашу метку AUTOPILOT_GROUP (наследуется потомками);
+        # PGID мог достаться чужой группе — её не трогаем
+        if members and token and any(_has_token(pid, token) for pid in members):
+            if not stop_group(pg, grace=10):
+                notes.append(f"группа процессов {pg} прошлой сессии не остановилась — повторю при следующем запуске")
+                continue   # запись остаётся
+        elif members:
+            notes.append(f"группа процессов {pg} жива, но не подтверждена как наша — не трогаю "
+                         f"(проверьте: ps -A -o pid,pgid,command | awk '$2=={pg}')")
         rec.unlink(missing_ok=True)
+    return notes
 
 
-def _group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return False
+def _members(pgid: int) -> list[int]:
+    out = subprocess.run(("ps", "-A", "-o", "pid=,pgid="), capture_output=True, text=True).stdout
+    pids = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == str(pgid):
+            pids.append(int(parts[0]))
+    return pids
+
+
+def _has_token(pid: int, token: str) -> bool:
+    mark = f"AUTOPILOT_GROUP={token}"
+    environ = Path(f"/proc/{pid}/environ")
+    if environ.exists():
+        try:
+            return mark.encode() in environ.read_bytes().split(b"\0")
+        except OSError:
+            return False
+    out = subprocess.run(("ps", "-E", "-ww", "-o", "command=", "-p", str(pid)), capture_output=True, text=True).stdout
+    return mark in out.split()
 
 
 def run_group(cmd: list, cwd, stdin_text: str | None, out_path: Path, err_path: Path | None, timeout: int, env: dict,
@@ -105,6 +123,8 @@ def run_group(cmd: list, cwd, stdin_text: str | None, out_path: Path, err_path: 
     останавливаются. Группа учитывается файлом state/pgids/<pgid> до завершения."""
     if STOP_EVENT.is_set():
         raise SystemExit(130)
+    token = uuid.uuid4().hex
+    env = {**env, "AUTOPILOT_GROUP": token}   # метка группы: по ней stop_recorded узнаёт своих после аварии
     out = open(out_path, "w", encoding="utf-8")
     err = open(err_path, "w", encoding="utf-8") if err_path else None
     try:
@@ -112,7 +132,7 @@ def run_group(cmd: list, cwd, stdin_text: str | None, out_path: Path, err_path: 
                              stdout=out, stderr=err if err else subprocess.STDOUT, text=True, env=env,
                              start_new_session=True)
         rec = _pg_dir(state) / str(p.pid)
-        rec.write_text(_start_time(p.pid), encoding="utf-8")
+        rec.write_text(token, encoding="utf-8")
         with _lock:
             _running[p.pid] = rec
             stopping = STOP_EVENT.is_set()   # STOP пришёл между проверкой и регистрацией: stop_running нас не видел

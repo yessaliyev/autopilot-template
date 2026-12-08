@@ -40,10 +40,9 @@ def cmd_run(args) -> int:
     d = driver()
 
     def on_signal(signum, _frame):
-        if proc.STOP_EVENT.is_set():   # повторный сигнал не прерывает уборку
-            return
-        proc.STOP_EVENT.set()          # прервать ожидания во всех потоках; сессии гасит поток-сторож
-        raise SystemExit(130)
+        # только событие: сессии гасит поток-сторож, ожидания и run_group выходят по событию сами,
+        # а исключение из обработчика могло бы прервать регистрацию только что запущенной группы
+        proc.STOP_EVENT.set()
 
     try:
         with proc.single(d.state / "drive.lock"):
@@ -122,11 +121,18 @@ def cmd_resume(args) -> int:
 # --- состояние --------------------------------------------------------------------------------------
 def cmd_status(args) -> int:
     d = driver()
+    remote_note = ""
+    if d.push:
+        try:
+            d.fetch_remote_tags()   # без сети — последнее известное состояние remote
+        except gitx.GitError:
+            remote_note = "remote недоступен: публикация тегов не проверена"
     st = d.compute()
     led = d.ledger
     info = {"state": st.step, "plan": st.plan, "task": st.task, "milestone": st.milestone, "stages": list(st.stages),
             "reason": st.reason, "need": st.need, "driver_pid": proc.lock_holder(d.state / "drive.lock"),
-            "limit": (d.state / "LIMIT").exists(), "cost_usd": round(led.cost(), 2), "progress": None}
+            "limit": (d.state / "LIMIT").exists(), "cost_usd": round(led.cost(), 2), "progress": None,
+            "remote_note": remote_note}
     if st.plan and gitx.branch_exists(d.root, d.branch(st.plan)):
         text = d.plan_text(st.plan)
         if text:
@@ -138,6 +144,8 @@ def cmd_status(args) -> int:
         print(json.dumps(info, ensure_ascii=False, indent=1))
         return 0
     print(f"Состояние: {st.label()}")
+    if remote_note:
+        print(f"Внимание:  {remote_note}")
     print(f"Драйвер:   {'PID ' + info['driver_pid'] if info['driver_pid'] else 'не запущен'}"
           f"{'  (ждёт usage limit)' if info['limit'] else ''}")
     if st.reason:

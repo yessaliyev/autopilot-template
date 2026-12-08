@@ -11,12 +11,21 @@ top="$(git -C "$DST" rev-parse --show-toplevel 2>/dev/null || true)"
 gd="$(git -C "$DST" rev-parse --path-format=absolute --git-dir)"
 cd_="$(git -C "$DST" rev-parse --path-format=absolute --git-common-dir)"
 [ "$gd" = "$cd_" ] || { echo "$DST — дополнительный worktree; ставьте в основной каталог репозитория"; exit 1; }
-[ "$SRC" != "$DST" ] || { echo "$DST — сам шаблон; укажите каталог проекта"; exit 1; }
-if [ -e "$DST/autopilot" ] && [ ! -f "$DST/autopilot/ENGINE" ] && \
-   { [ ! -f "$DST/autopilot/ap/driver.py" ] || ! grep -q "Маршрут — код" "$DST/autopilot/ap/driver.py" 2>/dev/null; }; then
-  echo "в $DST уже есть autopilot/, и это не движок шаблона (нет autopilot/ENGINE) — ничего не трогаю."
-  echo "переименуйте свой каталог autopilot/ и запустите установку снова."
-  exit 1
+# один и тот же каталог (в том числе через другой регистр пути или symlink) — не ставим шаблон сам в себя
+if [ "$SRC" -ef "$DST" ] || [ "$SRC/autopilot" -ef "$DST/autopilot" ]; then
+  echo "$DST — сам шаблон; укажите каталог проекта"; exit 1
+fi
+if [ -e "$DST/autopilot" ] && [ ! -f "$DST/autopilot/ENGINE" ]; then
+  # ранняя версия шаблона без маркера: заменяем, только если в каталоге нет файлов, которых нет в движке
+  extra="$(cd "$DST/autopilot" && find . -type f ! -path '*/__pycache__/*' | while read -r f; do
+             [ -e "$SRC/autopilot/$f" ] || echo "$f"; done)"
+  if [ ! -f "$DST/autopilot/ap/driver.py" ] || ! grep -q "Маршрут — код" "$DST/autopilot/ap/driver.py" 2>/dev/null \
+     || [ -n "$extra" ]; then
+    echo "в $DST уже есть autopilot/, и это не движок шаблона (нет autopilot/ENGINE) — ничего не трогаю."
+    [ -z "$extra" ] || { echo "файлы не из движка:"; echo "$extra" | sed 's/^/  /'; }
+    echo "переименуйте или перенесите свой каталог autopilot/ и запустите установку снова."
+    exit 1
+  fi
 fi
 
 say() { printf '  %s\n' "$*"; }
