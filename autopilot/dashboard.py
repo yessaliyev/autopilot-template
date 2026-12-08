@@ -47,6 +47,12 @@ def last_actions(state: Path, n: int = 8) -> tuple[str, list[str]]:
 def frame() -> str:
     cfg = load(root())
     d = Driver(cfg)
+    note = ""
+    if d.push and not (d.state / "remote-tags.json").exists():
+        try:
+            d.fetch_remote_tags()
+        except Exception:   # noqa: BLE001 — панель не падает из-за сети
+            note = "remote недоступен: публикация тегов не проверена"
     st = d.compute()
     out = [f"{BOLD}Автопилот · {cfg.project['name'] or cfg.root.name}{RESET}   {time.strftime('%H:%M:%S')}"]
     pid = proc.lock_holder(d.state / "drive.lock")
@@ -54,6 +60,8 @@ def frame() -> str:
                + (f"  {YELLOW}ждёт usage limit{RESET}" if (d.state / 'LIMIT').exists() else ""))
     color = RED if st.step in ("blocked", "owner") else GREEN
     out.append(f"Состояние: {color}{st.label()}{RESET}")
+    if note:
+        out.append(f"{YELLOW}{note}{RESET}")
     if (d.state / "BLOCKED").exists():
         b = read_kv(d.state / "BLOCKED")
         out.append(f"{RED}BLOCKED{RESET} {b.get('reason', '')}")

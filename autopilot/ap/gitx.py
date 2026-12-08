@@ -18,8 +18,17 @@ def _env() -> dict:
     return env
 
 
+NETWORK = {"fetch", "push", "ls-remote", "pull"}
+NETWORK_TIMEOUT = int(os.environ.get("AUTOPILOT_GIT_TIMEOUT_SEC", "600"))
+
+
 def git(cwd, *args, check: bool = True, input: str | None = None) -> str:
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, input=input, env=_env())
+    timeout = NETWORK_TIMEOUT if args and args[0] in NETWORK else None   # зависший remote не вешает драйвер
+    try:
+        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, input=input, env=_env(),
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise GitError(f"git {' '.join(args)}: нет ответа за {timeout} с")
     if check and p.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {(p.stderr or p.stdout).strip()[-500:]}")
     return p.stdout.strip()

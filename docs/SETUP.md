@@ -88,8 +88,8 @@ cd ~/work/my-project && git status            # git-репозиторий, чи
 | `CLAUDE.md` | раздел «Автопилот»: что сессиям нельзя, правила коммитов |
 
 Обновление движка — тот же `install.sh` из свежего шаблона, при остановленном драйвере
-(`make ap-stop`, дождаться «не запущен» в `make ap-status`). Установку без файла `autopilot/ENGINE`
-(ранняя версия шаблона) установщик узнаёт по `autopilot/ap/driver.py` и обновляет. После обновления — `make ap-test`;
+(`make ap-stop`, дождаться «не запущен» в `make ap-status`). Каталог `autopilot/` без файла `autopilot/ENGINE` установщик
+не трогает. После обновления — `make ap-test`;
 если драйвер пишет `ConfigError`, поправьте `autopilot.toml` по тексту ошибки (например, `ci.workflow` → `ci.workflows`).
 
 ### 2.2. `make verify` — главная проверка

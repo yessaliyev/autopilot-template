@@ -394,6 +394,16 @@ class Driver:
         for _ in range(max_steps):
             if proc.STOP_EVENT.is_set():
                 raise SystemExit(130)
+            if not (self.state / "BLOCKED").exists():
+                try:
+                    self.recover_attempts()   # до compute: шаг выбирается по уже откатанной ветке
+                except Blocked as b:
+                    self.block(b, State("recover"))
+                    return OWNER
+                except (gitx.GitError, gitx.NotOurWorktree) as e:
+                    self.block(Blocked(f"git: {e}", "разберитесь с деревом вручную, затем make ap-resume", "git"),
+                               State("recover"))
+                    return OWNER
             st = self.compute()
             if st.step == "done":
                 self.log("Всё закрыто")
@@ -448,7 +458,6 @@ class Driver:
                 return
 
     def execute(self, st: State) -> None:
-        self.recover_attempts()
         fn = {"start": self.do_start, "plan": self.do_plan, "review-plan": self.do_review, "fix-plan": self.do_fix,
               "task": self.do_task, "record": self.do_record, "ci": self.do_ci, "fix-ci": self.do_fix_ci,
               "review": self.do_review, "fix": self.do_fix, "sync": self.do_sync, "merge": self.do_merge,
@@ -638,7 +647,15 @@ class Driver:
         self.finish_rollback(st, base, ref, why)
 
     def finish_rollback(self, st: State, base: str, ref: str, why: str) -> None:
-        """Идемпотентно: остатки — в stash, ветка — к базе, запись попытки, снятие пометки отката."""
+        """Идемпотентно: остатки — в stash, ветка — к базе, запись попытки, снятие пометки отката.
+        Только в зарегистрированном worktree на ветке плана: чужую ветку не сбрасываем."""
+        gitx.check_worktree(self.root, self.wt)
+        cur = gitx.git(self.wt, "symbolic-ref", "-q", "--short", "HEAD", check=False) if self.wt.exists() else ""
+        if cur != self.branch(st.plan):
+            raise Blocked(f"незавершённый откат попытки {st.task}, но {self.wt} на ветке «{cur or 'detached'}», "
+                          f"а не {self.branch(st.plan)}",
+                          f"верните worktree на {self.branch(st.plan)} (git -C {self.wt} switch {self.branch(st.plan)}),"
+                          f" затем make ap-resume; коммиты попытки — {ref}", "git")
         gitx.tidy(self.wt, st.task)
         gitx.git(self.wt, "reset", "-q", "--hard", base)
         if not self.ledger.last("attempt", task=st.task, ref=ref):

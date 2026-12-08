@@ -119,6 +119,13 @@ class Groups(unittest.TestCase):
             self.assertIsNone(foreign.poll(), "чужая группа не тронута")
             self.assertTrue(any(str(foreign.pid) in n for n in notes), notes)
             self.assertEqual(list((state / "pgids").iterdir()), [])
+            # метка в argv, а не в окружении, — не подтверждение
+            fake = subprocess.Popen([sys.executable, "-c", code, "AUTOPILOT_GROUP=tok-argv"], start_new_session=True,
+                                    env={k: v for k, v in os.environ.items() if k != "AUTOPILOT_GROUP"})
+            time.sleep(0.5)
+            self.assertFalse(proc._has_token(fake.pid, "tok-argv"))
+            fake.kill()
+            fake.wait()
         finally:
             for p in (own, foreign):
                 p.kill()
@@ -401,6 +408,29 @@ class E2E(unittest.TestCase):
         sessions = [r for r in self.ledger("session") if r.get("task") == "M1-P1-T01"]
         self.assertEqual(len(sessions), 2, "коммит прерванного отката не принят")
 
+    def test_rollback_refuses_foreign_branch(self):
+        """Незавершённый откат, а worktree переключён на другую ветку: не сбрасываем её — BLOCKED."""
+        self.make({})
+        for _ in range(10):
+            if json.loads(self.drive("status", "--json").stdout)["state"] == "task":
+                break
+            self.drive("run", "--once")
+        wt = self.tmp / "toy-plan"
+        base = sh(wt, "git", "rev-parse", "HEAD").stdout.strip()
+        sh(wt, "git", "switch", "-q", "-c", "owner-work")
+        (wt / "mine.txt").write_text("моё\n")
+        sh(wt, "git", "add", "mine.txt")
+        sh(wt, "git", "commit", "-q", "-m", "работа владельца")
+        mine = sh(wt, "git", "rev-parse", "HEAD").stdout.strip()
+        counters = self.proj / ".autopilot" / "counters.json"
+        c = json.loads(counters.read_text()) if counters.exists() else {}
+        c.setdefault("rollback", {})["M1-P1-T01"] = {"plan": "M1-P1", "base": base, "why": "тест",
+                                                     "ref": "refs/autopilot/attempts/M1-P1-T01-1"}
+        counters.write_text(json.dumps(c))
+        self.run_all(expect=10)
+        self.assertEqual(self.blocked()["kind"], "git")
+        self.assertEqual(sh(wt, "git", "rev-parse", "owner-work").stdout.strip(), mine, "чужая ветка не сброшена")
+
     def test_protected_files_reverted(self):
         self.make({"claude": {"task:M1-P1-T01": ["protect"]}})
         self.run_all()
@@ -609,16 +639,13 @@ class Install(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertTrue((copy / "autopilot" / "ENGINE").exists())
 
-    def test_upgrades_legacy_install_without_engine_marker(self):
+    def test_refuses_engine_like_dir_without_marker(self):
         self.install()
         (self.proj / "autopilot" / "ENGINE").unlink()
-        self.install()
-        self.assertTrue((self.proj / "autopilot" / "ENGINE").exists())
-        (self.proj / "autopilot" / "ENGINE").unlink()
-        (self.proj / "autopilot" / "ap" / "local.py").write_text("# своё")
+        (self.proj / "autopilot" / "ap" / "config.py").write_text("# своё")
         r = self.install(check=False)
-        self.assertNotEqual(r.returncode, 0, "лишние файлы в старой установке — не заменяем")
-        self.assertTrue((self.proj / "autopilot" / "ap" / "local.py").exists())
+        self.assertNotEqual(r.returncode, 0, "без ENGINE каталог не заменяется, даже если похож на движок")
+        self.assertEqual((self.proj / "autopilot" / "ap" / "config.py").read_text(), "# своё")
 
     def test_refuses_subdir(self):
         (self.proj / "sub").mkdir()

@@ -16,16 +16,9 @@ if [ "$SRC" -ef "$DST" ] || [ "$SRC/autopilot" -ef "$DST/autopilot" ]; then
   echo "$DST — сам шаблон; укажите каталог проекта"; exit 1
 fi
 if [ -e "$DST/autopilot" ] && [ ! -f "$DST/autopilot/ENGINE" ]; then
-  # ранняя версия шаблона без маркера: заменяем, только если в каталоге нет файлов, которых нет в движке
-  extra="$(cd "$DST/autopilot" && find . -type f ! -path '*/__pycache__/*' | while read -r f; do
-             [ -e "$SRC/autopilot/$f" ] || echo "$f"; done)"
-  if [ ! -f "$DST/autopilot/ap/driver.py" ] || ! grep -q "Маршрут — код" "$DST/autopilot/ap/driver.py" 2>/dev/null \
-     || [ -n "$extra" ]; then
-    echo "в $DST уже есть autopilot/, и это не движок шаблона (нет autopilot/ENGINE) — ничего не трогаю."
-    [ -z "$extra" ] || { echo "файлы не из движка:"; echo "$extra" | sed 's/^/  /'; }
-    echo "переименуйте или перенесите свой каталог autopilot/ и запустите установку снова."
-    exit 1
-  fi
+  echo "в $DST уже есть autopilot/ без маркера autopilot/ENGINE — это не движок шаблона, ничего не трогаю."
+  echo "переименуйте свой каталог (mv autopilot autopilot.old), запустите установку и перенесите нужное вручную."
+  exit 1
 fi
 
 say() { printf '  %s\n' "$*"; }

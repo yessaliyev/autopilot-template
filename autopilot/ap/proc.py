@@ -45,12 +45,18 @@ def stop_group(pgid: int, grace: float = 30) -> bool:
     return False
 
 
-def stop_on_event(grace: float = 5) -> threading.Thread:
+def stop_on_event(grace: float = 5, hard_exit_after: float = 60, on_hard_exit=None) -> threading.Thread:
     """Поток-сторож: по STOP_EVENT гасит запущенные группы. Обработчик сигнала только ставит событие —
-    так он не берёт _lock, который может держать прерванный им же поток."""
+    так он не берёт _lock, который может держать прерванный им же поток. Если драйвер не вышел сам
+    за hard_exit_after секунд (завис на git/сети вне run_group) — аварийный выход; lock снимет ОС."""
     def watch():
         STOP_EVENT.wait()
         stop_running(grace=grace)
+        time.sleep(hard_exit_after)
+        if on_hard_exit:
+            with contextlib.suppress(Exception):
+                on_hard_exit()
+        os._exit(1)
     t = threading.Thread(target=watch, name="stop-watch", daemon=True)
     t.start()
     return t
@@ -113,8 +119,13 @@ def _has_token(pid: int, token: str) -> bool:
             return mark.encode() in environ.read_bytes().split(b"\0")
         except OSError:
             return False
-    out = subprocess.run(("ps", "-E", "-ww", "-o", "command=", "-p", str(pid)), capture_output=True, text=True).stdout
-    return mark in out.split()
+    # macOS: ps -E печатает argv и следом окружение одной строкой — смотрим только хвост после argv
+    argv = subprocess.run(("ps", "-ww", "-o", "command=", "-p", str(pid)), capture_output=True, text=True).stdout.strip()
+    full = subprocess.run(("ps", "-E", "-ww", "-o", "command=", "-p", str(pid)), capture_output=True,
+                          text=True).stdout.strip()
+    if not argv or not full.startswith(argv):
+        return False
+    return mark in full[len(argv):].split()
 
 
 def run_group(cmd: list, cwd, stdin_text: str | None, out_path: Path, err_path: Path | None, timeout: int, env: dict,

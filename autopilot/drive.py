@@ -46,7 +46,8 @@ def cmd_run(args) -> int:
 
     try:
         with proc.single(d.state / "drive.lock"):
-            proc.stop_on_event(grace=5)
+            proc.stop_on_event(grace=5, hard_exit_after=float(os.environ.get("AUTOPILOT_HARD_EXIT_SEC", "60")),
+                               on_hard_exit=lambda: d.log("остановка: драйвер не вышел сам (git/сеть) — аварийный выход"))
             signal.signal(signal.SIGTERM, on_signal)
             signal.signal(signal.SIGHUP, on_signal)
             caff = None
