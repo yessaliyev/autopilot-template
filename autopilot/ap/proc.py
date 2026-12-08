@@ -1,4 +1,4 @@
-"""Процессы: команды в своей группе с таймаутом, lock драйвера, уведомления, атомарная запись."""
+"""Процессы: команды в своей группе с таймаутом и учётом групп, lock драйвера, уведомления, атомарная запись."""
 from __future__ import annotations
 
 import contextlib
@@ -12,7 +12,8 @@ import threading
 import time
 from pathlib import Path
 
-_running: dict[int, str] = {}
+STOP_EVENT = threading.Event()   # SIGTERM драйвера: прервать ожидания и не начинать новое
+_running: dict[int, Path] = {}
 _lock = threading.Lock()
 
 
@@ -24,14 +25,10 @@ def _start_time(pid: int) -> str:
     return subprocess.run(("ps", "-o", "lstart=", "-p", str(pid)), capture_output=True, text=True).stdout.strip()
 
 
-def _write_pgids(state: Path) -> None:
-    with _lock:
-        lines = "".join(f"{pg}\t{st}\n" for pg, st in _running.items())
-    path = state / "session.pgid"
-    if lines:
-        path.write_text(lines, encoding="utf-8")
-    else:
-        path.unlink(missing_ok=True)
+def _pg_dir(state: Path) -> Path:
+    d = state / "pgids"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def stop_group(pgid: int, grace: float = 30) -> bool:
@@ -51,37 +48,48 @@ def stop_group(pgid: int, grace: float = 30) -> bool:
     return False
 
 
-def stop_running(state: Path) -> None:
+def stop_running(grace: float = 10) -> None:
+    """Остановить группы, запущенные этим процессом (все потоки)."""
     with _lock:
-        groups = list(_running)
-    for pg in groups:
-        stop_group(pg, grace=10)
+        groups = list(_running.items())
+    for pg, rec in groups:
+        stop_group(pg, grace=grace)
+        rec.unlink(missing_ok=True)
     with _lock:
-        _running.clear()
-    _write_pgids(state)
+        for pg, _ in groups:
+            _running.pop(pg, None)
 
 
 def stop_recorded(state: Path) -> None:
-    """Группы сессий прошлого (упавшего) драйвера из session.pgid — остановить, если PID не переиспользован."""
-    path = state / "session.pgid"
-    if not path.exists():
+    """Группы сессий прошлого (упавшего) драйвера: state/pgids/<pgid> — остановить, если PID не переиспользован.
+    Вызывать только владельцу lock драйвера."""
+    d = state / "pgids"
+    if not d.exists():
         return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        pg, _, started = line.partition("\t")
-        if pg.isdigit() and int(pg) > 1 and _start_time(int(pg)) == started.strip():
-            stop_group(int(pg), grace=10)
-    path.unlink(missing_ok=True)
+    for rec in d.iterdir():
+        if rec.name.isdigit() and int(rec.name) > 1:
+            started = rec.read_text(encoding="utf-8").strip()
+            if started and _start_time(int(rec.name)) == started:
+                stop_group(int(rec.name), grace=10)
+        rec.unlink(missing_ok=True)
 
 
-def run_group(cmd: list, cwd, stdin_text: str | None, out_path: Path, err_path: Path, timeout: int, env: dict,
+def run_group(cmd: list, cwd, stdin_text: str | None, out_path: Path, err_path: Path | None, timeout: int, env: dict,
               state: Path) -> tuple[int, bool]:
-    """Команда в своей группе процессов; (код, таймаут?). Потомки, пережившие лидера, останавливаются."""
-    with open(out_path, "w", encoding="utf-8") as out, open(err_path, "w", encoding="utf-8") as err:
+    """Команда в своей группе процессов; (код, таймаут?). err_path=None — stderr в out. Потомки, пережившие лидера,
+    останавливаются. Группа учитывается файлом state/pgids/<pgid> до завершения."""
+    if STOP_EVENT.is_set():
+        raise SystemExit(130)
+    out = open(out_path, "w", encoding="utf-8")
+    err = open(err_path, "w", encoding="utf-8") if err_path else None
+    try:
         p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                             stdout=out, stderr=err, text=True, env=env, start_new_session=True)
+                             stdout=out, stderr=err if err else subprocess.STDOUT, text=True, env=env,
+                             start_new_session=True)
+        rec = _pg_dir(state) / str(p.pid)
+        rec.write_text(_start_time(p.pid), encoding="utf-8")
         with _lock:
-            _running[p.pid] = _start_time(p.pid)
-        _write_pgids(state)
+            _running[p.pid] = rec
         timed = False
         try:
             p.communicate(input=stdin_text, timeout=timeout)
@@ -93,8 +101,20 @@ def run_group(cmd: list, cwd, stdin_text: str | None, out_path: Path, err_path: 
             stop_group(p.pid, grace=5)
             with _lock:
                 _running.pop(p.pid, None)
-            _write_pgids(state)
+            rec.unlink(missing_ok=True)
+    finally:
+        out.close()
+        if err:
+            err.close()
+    if STOP_EVENT.is_set():
+        raise SystemExit(130)
     return (124 if timed else p.returncode), timed
+
+
+def pause(seconds: float) -> None:
+    """Сон, который прерывает остановка драйвера."""
+    if STOP_EVENT.wait(seconds):
+        raise SystemExit(130)
 
 
 @contextlib.contextmanager
@@ -134,7 +154,7 @@ def lock_holder(lock: Path) -> str | None:
 
 def write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
 

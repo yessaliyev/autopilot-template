@@ -38,31 +38,35 @@ def driver() -> Driver:
 # --- запуск и остановка ---------------------------------------------------------------------------
 def cmd_run(args) -> int:
     d = driver()
-    caff = None
-    if sys.platform == "darwin" and shutil.which("caffeinate") and not os.environ.get("AUTOPILOT_NO_CAFFEINATE"):
-        caff = subprocess.Popen(["caffeinate", "-dims", "-w", str(os.getpid())], stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
 
     def on_signal(signum, _frame):
+        proc.STOP_EVENT.set()          # прервать ожидания (лимит, CI, пауза) во всех потоках
+        proc.stop_running(grace=5)     # и сразу погасить сессии, не дожидаясь потоков ревью
         raise SystemExit(130)
 
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGHUP, on_signal)
     try:
         with proc.single(d.state / "drive.lock"):
-            d.log(f"драйвер запущен (PID {os.getpid()})")
-            return d.run(once=args.once, max_steps=args.max_steps)
+            signal.signal(signal.SIGTERM, on_signal)
+            signal.signal(signal.SIGHUP, on_signal)
+            caff = None
+            if sys.platform == "darwin" and shutil.which("caffeinate") and not os.environ.get("AUTOPILOT_NO_CAFFEINATE"):
+                caff = subprocess.Popen(["caffeinate", "-dims", "-w", str(os.getpid())], stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL)
+            (d.state / "STOP").unlink(missing_ok=True)   # запуск владельцем отменяет прошлую просьбу остановиться
+            try:
+                d.log(f"драйвер запущен (PID {os.getpid()})")
+                return d.run(once=args.once, max_steps=args.max_steps)
+            except SystemExit:
+                d.log("получен сигнал — драйвер остановлен, сессия прервана")
+                return ERROR
+            finally:   # уборка — только владельцем lock и до его освобождения
+                proc.stop_running()
+                (d.state / "LIMIT").unlink(missing_ok=True)
+                if caff:
+                    caff.terminate()
     except proc.LockBusy as e:
         print(e, file=sys.stderr)
         return ERROR
-    except SystemExit:
-        d.log("получен сигнал — драйвер остановлен, сессия прервана")
-        return ERROR
-    finally:
-        proc.stop_running(d.state)
-        (d.state / "LIMIT").unlink(missing_ok=True)
-        if caff:
-            caff.terminate()
 
 
 def cmd_start(args) -> int:
@@ -71,12 +75,13 @@ def cmd_start(args) -> int:
     if holder:
         print(f"драйвер уже запущен (PID {holder})")
         return 0
+    (d.state / "STOP").unlink(missing_ok=True)
     with open(d.state / "console.log", "a", encoding="utf-8") as console:
         p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "run", "--max-steps", str(args.max_steps)],
                              cwd=d.root, stdin=subprocess.DEVNULL, stdout=console, stderr=subprocess.STDOUT,
                              start_new_session=True)
-    print(f"драйвер запущен в фоне: PID {p.pid}; журнал {d.state / 'console.log'}; панель — make dashboard; "
-          f"остановить после шага — make stop")
+    print(f"драйвер запущен в фоне: PID {p.pid}; журнал {d.state / 'console.log'}; панель — make ap-dashboard; "
+          f"остановить после шага — make ap-stop")
     return 0
 
 
@@ -88,7 +93,8 @@ def cmd_stop(args) -> int:
         os.kill(int(holder), signal.SIGTERM)
         print(f"драйверу PID {holder} отправлен SIGTERM: сессия остановлена группой процессов")
     else:
-        print("STOP записан: драйвер остановится после текущего шага" if holder else "драйвер не запущен; STOP записан")
+        print(f"STOP записан: драйвер (PID {holder}) остановится после текущего шага; до правок дождитесь, пока "
+              f"make ap-status покажет «не запущен»" if holder else "драйвер не запущен")
     return 0
 
 
@@ -186,7 +192,7 @@ def cmd_answer(args) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(args.text.strip() + "\n")
-    print(f"ответ записан в {path}; дальше — make resume")
+    print(f"ответ записан в {path}; дальше — make ap-resume")
     return 0
 
 
@@ -195,7 +201,13 @@ def cmd_ask(args) -> int:
     d = driver()
     prompt = d.render("customer", plan=args.plan, question=args.question)
     out = d.state / "customer" / f"{args.plan}-{datetime.datetime.now():%Y%m%d-%H%M%S}.md"
-    sess = agents.run_codex(d.cfg, "customer", d.root, prompt, out, plan=args.plan)
+    # читать там, откуда спрашивают (worktree плана видит решения, уже записанные в ветке), если это наш worktree
+    cwd = Path.cwd()
+    try:
+        same = gitx.common_dir(cwd) == gitx.common_dir(d.root)
+    except gitx.GitError:
+        same = False
+    sess = agents.run_codex(d.cfg, "customer", cwd if same else d.root, prompt, out, plan=args.plan)
     d.ledger.add("session", agent="codex", step="customer", plan=args.plan, outcome=sess.outcome, log=sess.log,
                  question=args.question)
     if sess.outcome != "ok":
@@ -244,7 +256,8 @@ def main() -> int:
         s.set_defaults(fn=fn)
         return s
 
-    s = add("run", cmd_run, "цикл на переднем плане (коды: 0 — всё/STOP, 10 — ход владельца, 11 — шаг сделан)")
+    s = add("run", cmd_run, "цикл на переднем плане (коды: 0 — всё/STOP, 10 — ход владельца, 11 — шаг сделан, "
+                             "12 — предел шагов)")
     s.add_argument("--once", action="store_true")
     s.add_argument("--max-steps", type=int, default=500)
     s = add("start", cmd_start, "цикл в фоне (отдельная сессия процессов), журнал .autopilot/console.log")

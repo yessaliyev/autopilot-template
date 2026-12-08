@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import re
 import tomllib
 from pathlib import Path
 
@@ -17,13 +18,13 @@ DEFAULTS: dict = {
         "open_questions": "docs/open-questions.md",
         "state_dir": ".autopilot",
         "worktree": "",          # каталог дорожки плана; пусто — ../<имя корня>-plan
-        "remove_plan_on_merge": True,
     },
     "git": {"remote": "origin", "push": False},
     "ci": {
         "mode": "local",         # local | github | none
         "local_command": "make verify",
-        "workflow": "",          # github: имя или файл workflow; пусто — любой прогон на SHA
+        "workflows": [],         # github: обязательные workflow (имена); пусто — все прогоны на SHA после затишья
+        "settle_sec": 90,        # github без workflows: столько ждать новых прогонов после первого замеченного
         "timeout_min": 45,
         "start_timeout_min": 10,
         "red_in_row": 3,
@@ -104,6 +105,18 @@ class Config:
         self.milestones = self._milestones(data.get("milestones") or [])
         if self.ci["mode"] not in ("local", "github", "none"):
             raise ConfigError(f"ci.mode: local | github | none, а не {self.ci['mode']!r}")
+        if self.ci["mode"] == "github" and not self.git["push"]:
+            raise ConfigError("ci.mode = github требует git.push = true")
+        if not isinstance(self.ci["workflows"], list):
+            raise ConfigError("ci.workflows — список имён workflow")
+        kinds = self.review["kinds"]
+        if not isinstance(kinds, list) or not kinds:
+            raise ConfigError("review.kinds — непустой список видов ревью, например [\"review\"]")
+        if len(set(kinds)) != len(kinds):
+            raise ConfigError(f"review.kinds: повторы в {kinds}")
+        for k in kinds:
+            if k == "plan" or not re.fullmatch(r"[a-z][a-z0-9-]*", str(k)) or k.startswith(("fix", "review-plan")):
+                raise ConfigError(f"review.kinds: недопустимый вид {k!r} (plan зарезервирован; латиница, цифры, «-»)")
 
     @staticmethod
     def _milestones(items: list) -> list:

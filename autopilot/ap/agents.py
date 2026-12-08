@@ -123,13 +123,25 @@ BLOCKER_RE = re.compile(r"^\s*\**BLOCKER\s+([^\s:\[]+)\s*(?:\[repeat\]\s*)?:", r
 
 
 def verdict(text: str) -> str | None:
-    """passed | blockers по строке VERDICT; без неё — blockers, если есть строки BLOCKER; иначе None (невалидно)."""
+    """passed | blockers; None — ответ невалиден (повторить ревью). Вердикт обязан согласоваться со списком блокеров:
+    passed — ни одной строки BLOCKER; blockers — хотя бы одна строка BLOCKER с id, id не повторяются.
+    Без строки VERDICT — blockers, если есть строки BLOCKER."""
+    ids = blockers(text)
+    if len(set(ids)) != len(ids):
+        return None
+    found = None
     for line in text.splitlines():
         s = line.strip().strip("*`").strip()
         if s.upper().startswith("VERDICT:"):
-            v = s.partition(":")[2].strip().strip("*`").lower()
-            return v if v in ("passed", "blockers") else None
-    return "blockers" if BLOCKER_RE.search(text) else None
+            found = s.partition(":")[2].strip().strip("*`").lower()
+            break
+    if found is None:
+        return "blockers" if ids else None
+    if found == "passed":
+        return None if ids else "passed"
+    if found == "blockers":
+        return "blockers" if ids else None
+    return None
 
 
 def blockers(text: str) -> list[str]:

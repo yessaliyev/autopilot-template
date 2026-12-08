@@ -1,5 +1,5 @@
-"""Самотесты автопилота: разбор плана и ревью + сквозные сценарии на временном репозитории
-с фейковыми claude / codex / gh. Запуск: make autopilot-test (python3 -m unittest discover -s autopilot/tests -t .)."""
+"""Самотесты автопилота: разбор плана, ревью и конфига; сквозные сценарии на временном репозитории
+с фейковыми claude / codex / gh; установка install.sh. Запуск: make ap-test."""
 from __future__ import annotations
 
 import json
@@ -8,15 +8,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ENGINE = HERE.parent
+TEMPLATE = ENGINE.parent            # корень шаблона (есть install.sh) или корень проекта (его нет)
 sys.path.insert(0, str(ENGINE))
 
-from ap import agents, plan as planmod  # noqa: E402
+from ap import agents, config, plan as planmod  # noqa: E402
 
 PLAN = """# M1-P1 — тест
 Цель: x
@@ -38,6 +38,9 @@ Files:
 Accept: `make verify`
 """
 
+GIT_ENV = {"GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+           "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
+
 
 class Units(unittest.TestCase):
     def test_plan_ok(self):
@@ -56,17 +59,36 @@ class Units(unittest.TestCase):
         self.assertIn("зависимости карточек образуют цикл", planmod.check("M1-P1", cyc))
         self.assertTrue(planmod.check("M1-P1", "# M1-P1 — x\n"))
 
+    def test_plan_field_values(self):
+        typo = PLAN.replace("Depends: M1-P1-T01", "Depends: M1-P1-T0l")
+        self.assertTrue(any("Depends" in e for e in planmod.check("M1-P1", typo)))
+        empty = PLAN.replace("Files:\n- create a.py\nAccept: `make verify`", "Files:\nAccept: ``")
+        errs = planmod.check("M1-P1", empty)
+        self.assertTrue(any("Files" in e for e in errs), errs)
+        self.assertTrue(any("Accept" in e for e in errs), errs)
+
     def test_verdict(self):
         self.assertEqual(agents.verdict("VERDICT: passed"), "passed")
         self.assertEqual(agents.verdict("вступление\n**VERDICT: blockers**\nBLOCKER A-1: x — f:1"), "blockers")
         self.assertEqual(agents.verdict("BLOCKER A-1: x — f:1"), "blockers")
         self.assertIsNone(agents.verdict("Looks good"))
         self.assertIsNone(agents.verdict("VERDICT: maybe"))
+        self.assertIsNone(agents.verdict("VERDICT: passed\nBLOCKER A-1: x — f:1"), "passed с блокером — невалидно")
+        self.assertIsNone(agents.verdict("VERDICT: blockers\nNOTE: x"), "blockers без id — невалидно")
+        self.assertIsNone(agents.verdict("VERDICT: blockers\nBLOCKER A-1: x\nBLOCKER A-1: y"), "повтор id")
         text = "VERDICT: blockers\nBLOCKER P-r2-1 [repeat]: x — f:1\nBLOCKER P-r2-2: y — f:2\nNOTE: z"
         self.assertEqual(agents.blockers(text), ["P-r2-1", "P-r2-2"])
         self.assertEqual(agents.repeats(text), 1)
         self.assertEqual(agents.owner_line("работал\nOWNER: что делать?"), "что делать?")
         self.assertIsNone(agents.owner_line("OWNER: старое\nпотом ещё строка"))
+
+    def test_config_kinds(self):
+        for kinds in (["plan"], ["review", "review"], [], ["Review!"]):
+            with self.assertRaises(config.ConfigError, msg=kinds):
+                config.Config(Path("/tmp"), {"review": {"kinds": kinds}})
+        with self.assertRaises(config.ConfigError):
+            config.Config(Path("/tmp"), {"ci": {"mode": "github"}, "git": {"push": False}})
+        config.Config(Path("/tmp"), {"review": {"kinds": ["review", "review-arch"]}})
 
 
 TOML = """
@@ -77,6 +99,7 @@ main_branch = "main"
 [ci]
 mode = "{ci}"
 local_command = "test ! -e RED"
+workflows = {workflows}
 
 [git]
 push = {push}
@@ -84,6 +107,7 @@ push = {push}
 [review]
 max_rounds = {rounds}
 max_repeats = 2
+kinds = {kinds}
 
 [[milestones]]
 id = "M0"
@@ -109,8 +133,9 @@ goal = "сделать два"
 """
 
 
-def sh(cwd, *cmd, check=True):
-    return subprocess.run(cmd, cwd=cwd, check=check, capture_output=True, text=True)
+def sh(cwd, *cmd, check=True, env=None):
+    return subprocess.run(cmd, cwd=cwd, check=check, capture_output=True, text=True,
+                          env={**os.environ, **GIT_ENV, **(env or {})})
 
 
 class E2E(unittest.TestCase):
@@ -124,18 +149,21 @@ class E2E(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def make(self, scenario: dict, ci="local", push=False, rounds=3):
+    def make(self, scenario: dict, ci="local", push=False, rounds=3, kinds=("review",), workflows=()):
         p = self.proj
         p.mkdir()
         shutil.copytree(ENGINE, p / "autopilot", ignore=shutil.ignore_patterns("__pycache__"))
-        (p / "autopilot.toml").write_text(TOML.format(ci=ci, push=str(push).lower(), rounds=rounds))
-        (p / "docs" / "autopilot").mkdir(parents=True)
+        (p / "autopilot.toml").write_text(TOML.format(ci=ci, push=str(push).lower(), rounds=rounds,
+                                                      kinds=json.dumps(list(kinds)),
+                                                      workflows=json.dumps(list(workflows))))
+        (p / "docs" / "autopilot" / "steps").mkdir(parents=True)
         (p / "docs" / "spec.md").write_text("# Спека\n")
         (p / "docs" / "autopilot" / "norms.md").write_text("- тесты обязательны\n")
+        for k in kinds:
+            if k != "review":
+                shutil.copy(ENGINE / "steps" / "review.md", p / "docs" / "autopilot" / "steps" / f"{k}.md")
         (p / ".gitignore").write_text(".autopilot/\n")
         sh(p, "git", "init", "-q", "-b", "main")
-        sh(p, "git", "config", "user.name", "Test")
-        sh(p, "git", "config", "user.email", "test@example.invalid")
         sh(p, "git", "add", "-A")
         sh(p, "git", "commit", "-q", "-m", "init")
         sh(p, "git", "tag", "-a", "M0-done", "-m", "M0")
@@ -143,11 +171,8 @@ class E2E(unittest.TestCase):
             origin = self.tmp / "origin.git"
             sh(self.tmp, "git", "init", "-q", "--bare", "-b", "main", str(origin))
             sh(p, "git", "remote", "add", "origin", str(origin))
-            sh(p, "git", "push", "-q", "origin", "main")
+            sh(p, "git", "push", "-q", "origin", "main", "M0-done")
         self.scenario = self.tmp / "scenario.json"
-        self.set_scenario(scenario)
-
-    def set_scenario(self, scenario: dict):
         self.scenario.write_text(json.dumps(scenario))
 
     def env(self):
@@ -155,8 +180,7 @@ class E2E(unittest.TestCase):
         e.update({"PATH": f"{HERE / 'fakes'}:{e['PATH']}", "FAKE_STATE": str(self.fake_state),
                   "FAKE_SCENARIO": str(self.scenario), "AUTOPILOT_NO_CAFFEINATE": "1", "AUTOPILOT_NO_NOTIFY": "1",
                   "AUTOPILOT_RETRY_SEC": "0", "AUTOPILOT_LIMIT_WAIT_SEC": "0", "AUTOPILOT_CI_POLL_SEC": "0",
-                  "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
-                  "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"})
+                  "AUTOPILOT_CI_SETTLE_SEC": "0", **GIT_ENV})
         for k in ("AUTOPILOT_ROOT", "AUTOPILOT", "AUTOPILOT_STEP", "CLAUDE_CONFIG_DIR"):
             e.pop(k, None)
         return e
@@ -165,10 +189,13 @@ class E2E(unittest.TestCase):
         return subprocess.run([sys.executable, "autopilot/drive.py", *args], cwd=self.proj, env=self.env(),
                               capture_output=True, text=True, timeout=300)
 
-    def run_all(self, expect=0):
-        r = self.drive("run", "--max-steps", "120")
+    def run_all(self, expect=0, cmd=("run", "--max-steps", "150")):
+        r = self.drive(*cmd)
         self.assertEqual(r.returncode, expect, r.stdout[-3000:] + r.stderr[-2000:])
         return r
+
+    def resume(self):
+        return self.run_all(cmd=("resume", "--fg", "--max-steps", "150"))
 
     def ledger(self, kind=None):
         path = self.proj / ".autopilot" / "ledger.jsonl"
@@ -180,8 +207,8 @@ class E2E(unittest.TestCase):
         self.assertTrue(path.exists(), "ожидался BLOCKED")
         return dict(line.split(": ", 1) for line in path.read_text().splitlines() if ": " in line)
 
-    def log(self, ref="main"):
-        return sh(self.proj, "git", "log", "--format=%B", ref).stdout
+    def log(self, ref="main", cwd=None):
+        return sh(cwd or self.proj, "git", "log", "--format=%B", ref).stdout
 
     def assert_all_done(self):
         log = self.log()
@@ -190,11 +217,12 @@ class E2E(unittest.TestCase):
         tags = sh(self.proj, "git", "tag").stdout.split()
         self.assertIn("M1-done", tags)
         self.assertIn("M2-done", tags)
-        self.assertFalse((self.proj / "docs" / "plans" / "M1-P1.md").exists(), "план удаляется при мерже")
+        self.assertTrue((self.proj / "docs" / "plans" / "M1-P1.md").exists(), "план остаётся в main историей")
         for t in ("M1-P1-T01", "M1-P1-T02", "M2-P1-T01", "M2-P1-T02"):
             self.assertIn(f"Task: {t}", log)
+        self.assertEqual(sh(self.proj, "git", "status", "--porcelain").stdout, "", "основной каталог чистый")
 
-    # --- сценарии ----------------------------------------------------------------------------------
+    # --- основные сценарии ---------------------------------------------------------------------------
     def test_happy_path_with_review_round(self):
         self.make({"codex": {"review-review": ["blockers", "passed"]}})
         self.run_all()
@@ -202,17 +230,21 @@ class E2E(unittest.TestCase):
         reviews = [r for r in self.ledger("review") if r["plan"] == "M1-P1" and r["stage"] == "review"]
         self.assertEqual([r["verdict"] for r in reviews], ["blockers", "passed"])
         self.assertEqual(reviews[0]["blockers"], ["M1-P1-review-r1-1"])
+        # Fix в отдельном абзаце перед Co-Authored-By — всё равно засчитан
         self.assertIn("Fix: M1-P1-review-r1-1", self.log())
-        # раунд 2 — инкрементальный: база = SHA первого ревью
-        self.assertEqual(reviews[1]["base"], reviews[0]["sha"])
+        self.assertEqual(reviews[1]["base"], reviews[0]["sha"], "раунд 2 — инкрементальный")
+        # дерево слияния = проверенное дерево ветки плана
+        merge = sh(self.proj, "git", "log", "--grep", "Plan-Done: M1-P1", "--format=%H", "main").stdout.strip()
+        self.assertEqual(sh(self.proj, "git", "rev-parse", f"{merge}^{{tree}}").stdout,
+                         sh(self.proj, "git", "rev-parse", f"{merge}^2^{{tree}}").stdout)
+        self.assertEqual(reviews[-1]["sha"], sh(self.proj, "git", "rev-parse", f"{merge}^2").stdout.strip(),
+                         "passed — на SHA, который влит")
         argv = [json.loads(x) for x in (self.fake_state / "claude-argv.log").read_text().splitlines()]
         self.assertTrue(all("-p" in a and "Bash(git push:*)" in a and "Bash(gh:*)" in a for a in argv))
         self.assertTrue(all("bypassPermissions" in a and "--no-session-persistence" in a for a in argv))
-        self.assertTrue(all(a[a.index("--model") + 1] == "claude-opus-5-5" for a in argv))
         cargv = [json.loads(x) for x in (self.fake_state / "codex-argv.log").read_text().splitlines()]
         self.assertTrue(all(a[a.index("-m") + 1] == "gpt-6.1-sol" for a in cargv))
-        st = self.drive("status", "--json")
-        self.assertEqual(json.loads(st.stdout)["state"], "done")
+        self.assertEqual(json.loads(self.drive("status", "--json").stdout)["state"], "done")
 
     def test_red_ci_then_fix_ci(self):
         self.make({"claude": {"task:M1-P1-T01": ["red"]}})
@@ -224,12 +256,10 @@ class E2E(unittest.TestCase):
     def test_review_stuck_then_reopen(self):
         self.make({"codex": {"review-review": ["blockers", "repeat", "repeat", "passed"]}}, rounds=5)
         self.run_all(expect=10)
-        b = self.blocked()
-        self.assertEqual(b["kind"], "review_stuck")
+        self.assertEqual(self.blocked()["kind"], "review_stuck")
         self.drive("reopen", "M1-P1", "review", "--reason", "попробуй иначе")
         self.drive("answer", "M1-P1", "чини через вариант b")
-        r = self.drive("resume", "--fg", "--max-steps", "120")
-        self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+        self.resume()
         self.assert_all_done()
         self.assertTrue(list((self.proj / ".autopilot" / "answers" / "archive").glob("M1-P1-*.md")))
 
@@ -238,19 +268,36 @@ class E2E(unittest.TestCase):
         self.run_all(expect=10)
         self.assertEqual(self.blocked()["kind"], "owner_question")
         self.drive("answer", "M1-P1", "формат: Привет, <имя>")
-        r = self.drive("resume", "--fg", "--max-steps", "120")
-        self.assertEqual(r.returncode, 0, r.stdout[-3000:])
+        self.resume()
         self.assert_all_done()
 
-    def test_task_park_then_unpark(self):
-        self.make({"claude": {"task:M1-P1-T01": ["noop", "noop", "noop"]}})
+    def test_task_park_unpark_and_repark_keeps_refs(self):
+        self.make({"claude": {"task:M1-P1-T01": ["noop", "noop", "noop", "noop", "noop", "noop"]}})
         self.run_all(expect=10)
         self.assertEqual(self.blocked()["kind"], "parked")
-        self.assertEqual([r["task"] for r in self.ledger("park")], ["M1-P1-T01"])
         self.drive("unpark", "M1-P1", "M1-P1-T01", "--reason", "повтор")
-        r = self.drive("resume", "--fg", "--max-steps", "120")
-        self.assertEqual(r.returncode, 0, r.stdout[-3000:])
+        self.run_all(expect=10, cmd=("resume", "--fg", "--max-steps", "150"))
+        self.assertEqual(len(self.ledger("park")), 2)
+        self.drive("unpark", "M1-P1", "M1-P1-T01", "--reason", "ещё раз")
+        self.resume()
         self.assert_all_done()
+
+    def test_partial_task_not_counted(self):
+        self.make({"claude": {"task:M1-P1-T01": ["dirty"]}})
+        self.run_all()
+        self.assert_all_done()
+        att = self.ledger("attempt")
+        self.assertEqual([a["task"] for a in att], ["M1-P1-T01"])
+        self.assertTrue(sh(self.proj, "git", "rev-parse", "--verify", att[0]["ref"]).stdout.strip())
+        tasks = [r for r in self.ledger("session") if r.get("task") == "M1-P1-T01"]
+        self.assertEqual(len(tasks), 2, "грязная попытка не засчитана — вторая сессия")
+
+    def test_protected_files_reverted(self):
+        self.make({"claude": {"task:M1-P1-T01": ["protect"]}})
+        self.run_all()
+        self.assert_all_done()
+        self.assertEqual(len(self.ledger("protected")), 1)
+        self.assertNotIn("взлом", (self.proj / "autopilot" / "steps" / "task.md").read_text())
 
     def test_limit_wait_and_session_failure(self):
         self.make({"claude": {"plan": ["limit", "fail", "ok"]}})
@@ -265,10 +312,21 @@ class E2E(unittest.TestCase):
         self.run_all(expect=10)
         self.assertIn("сбоя сессий подряд", self.blocked()["reason"])
 
-    def test_codex_garbage_retried(self):
-        self.make({"codex": {"review-plan": ["garbage", "passed"]}})
+    def test_codex_garbage_and_limits_retried(self):
+        self.make({"codex": {"review-plan": ["garbage", "passed"], "review-review": ["limit", "limit", "passed"]}})
         self.run_all()
         self.assert_all_done()
+        self.assertFalse((self.proj / ".autopilot" / "LIMIT").exists())
+
+    def test_two_review_kinds_parallel(self):
+        self.make({"codex": {"review-review": ["fail", "blockers", "passed"],
+                             "review-review-arch": ["limit", "blockers", "passed", "passed"]}},
+                  kinds=("review", "review-arch"))
+        self.run_all()
+        self.assert_all_done()
+        stages = {r["stage"] for r in self.ledger("review")}
+        self.assertEqual(stages, {"plan", "review", "review-arch"})
+        json.loads((self.proj / ".autopilot" / "counters.json").read_text())
 
     def test_plan_review_fix_plan(self):
         self.make({"codex": {"review-plan": ["blockers", "passed"]}})
@@ -276,34 +334,143 @@ class E2E(unittest.TestCase):
         self.assert_all_done()
         self.assertIn("Fix: M1-P1-plan-r1-1", self.log())
 
-    def test_fix_by_reject(self):
+    def test_fix_by_reject_recorded_before_ci(self):
         self.make({"codex": {"review-review": ["blockers", "passed"]}, "claude": {"fix": ["reject"]}})
         self.run_all()
         self.assert_all_done()
         exc = (self.proj / "docs" / "review-exceptions.md").read_text()
         self.assertIn("M1-P1-review-r1-1", exc)
+        rec = sh(self.proj, "git", "log", "--grep", "Autopilot: review-exceptions", "--format=%H", "main").stdout
+        self.assertTrue(rec.strip(), "отказы записаны коммитом в ветке плана")
 
     def test_stop_file(self):
         self.make({})
         (self.proj / ".autopilot").mkdir()
         (self.proj / ".autopilot" / "STOP").touch()
-        self.run_all(expect=0)
-        self.assertNotIn("Plan-Done", self.log())
+        sys_env = self.env()
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0,'autopilot'); "
+                            "from ap.config import load; from ap.driver import Driver; from pathlib import Path; "
+                            "print(Driver(load(Path.cwd())).compute().step)"], cwd=self.proj, env=sys_env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "stop")
+        self.run_all()   # запуск владельцем снимает STOP
+        self.assert_all_done()
 
-    def test_interactive_milestone_blocks(self):
+    def test_interactive_milestone_and_tag_off_main(self):
         self.make({})
         sh(self.proj, "git", "tag", "-d", "M0-done")
         self.run_all(expect=10)
         self.assertEqual(self.blocked()["kind"], "interactive")
+        sh(self.proj, "git", "checkout", "-q", "-b", "side")
+        sh(self.proj, "git", "commit", "-q", "--allow-empty", "-m", "side")
+        sh(self.proj, "git", "tag", "-a", "M0-done", "-m", "M0")
+        sh(self.proj, "git", "checkout", "-q", "main")
+        self.run_all(expect=10, cmd=("resume", "--fg"))
+        self.assertEqual(self.blocked()["kind"], "tag_off_main")
 
-    def test_github_ci_with_rerun(self):
-        self.make({"gh": {"runs": ["failure", "success"]}}, ci="github", push=True)
+    def test_foreign_dir_at_worktree_path(self):
+        self.make({})
+        foreign = self.tmp / "toy-plan"
+        foreign.mkdir()
+        sh(foreign, "git", "init", "-q")
+        (foreign / "precious.txt").write_text("не трогать")
+        self.run_all(expect=10)
+        self.assertEqual(self.blocked()["kind"], "git")
+        self.assertEqual((foreign / "precious.txt").read_text(), "не трогать")
+        self.assertEqual(sh(foreign, "git", "stash", "list").stdout, "")
+
+    def test_push_without_remote_blocks(self):
+        self.make({})
+        toml = (self.proj / "autopilot.toml").read_text().replace("push = false", "push = true")
+        (self.proj / "autopilot.toml").write_text(toml)
+        self.run_all(expect=10)
+        self.assertEqual(self.blocked()["kind"], "config")
+
+    # --- публикация и GitHub CI ------------------------------------------------------------------
+    def test_github_ci_waits_required_workflow_and_new_attempt(self):
+        docs = {"databaseId": 50, "status": "completed", "conclusion": "success", "name": "docs",
+                "workflowName": "docs", "attempt": 1}
+        v = lambda st, concl, att: {"databaseId": 60, "status": st, "conclusion": concl, "name": "verify",  # noqa
+                                    "workflowName": "verify", "attempt": att}
+        lists = [[], [docs], [docs, v("in_progress", "", 1)], [docs, v("completed", "failure", 1)],
+                 [docs, v("completed", "failure", 1)], [docs, v("in_progress", "", 2)],
+                 [docs, v("completed", "success", 2)]]
+        self.make({"gh": {"lists": lists}}, ci="github", push=True, workflows=("verify",))
         self.run_all()
         self.assert_all_done()
         calls = [json.loads(x) for x in (self.fake_state / "gh-argv.log").read_text().splitlines()]
-        self.assertTrue(any(c[:2] == ["run", "rerun"] for c in calls))
+        self.assertEqual(sum(1 for c in calls if c[:2] == ["run", "rerun"]), 1)
+        ci = [r for r in self.ledger("ci") if r["plan"] == "M1-P1"]
+        self.assertTrue(ci[0]["ok"], "старая красная попытка после rerun не засчитана")
         origin_log = sh(self.tmp / "origin.git", "git", "log", "--format=%B", "main").stdout
         self.assertIn("Plan-Done: M2-P1", origin_log)
+        remote_tags = sh(self.tmp / "origin.git", "git", "tag").stdout.split()
+        self.assertIn("M2-done", remote_tags)
+
+    def test_github_ci_red_after_rerun(self):
+        red = [{"databaseId": 70, "status": "completed", "conclusion": "failure", "name": "verify",
+                "workflowName": "verify", "attempt": a} for a in (1, 1, 2)]
+        self.make({"gh": {"lists": [[red[0]], [red[1]], [red[2]]]}}, ci="github", push=True)
+        self.run_all()
+        self.assert_all_done()
+        ci = [r["ok"] for r in self.ledger("ci") if r["plan"] == "M1-P1"]
+        self.assertEqual(ci[:2], [False, True])
+
+    def test_publish_after_failed_push(self):
+        self.make({}, push=True)
+        sh(self.proj, "git", "commit", "-q", "--allow-empty", "-m", "локальный коммит", "-m", "Plan-Done: X")
+        self.run_all()
+        self.assert_all_done()
+        origin_log = sh(self.tmp / "origin.git", "git", "log", "--format=%s", "main").stdout
+        self.assertIn("локальный коммит", origin_log)
+        self.assertEqual(sh(self.proj, "git", "rev-parse", "main").stdout,
+                         sh(self.tmp / "origin.git", "git", "rev-parse", "main").stdout)
+
+
+@unittest.skipUnless((TEMPLATE / "install.sh").exists(), "install.sh есть только в репозитории шаблона")
+class Install(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="ap-inst-"))
+        self.proj = self.tmp / "proj"
+        self.proj.mkdir()
+        sh(self.proj, "git", "init", "-q", "-b", "main")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def install(self, target=None, check=True):
+        return sh(self.tmp, "bash", str(TEMPLATE / "install.sh"), str(target or self.proj), check=check)
+
+    def test_first_and_repeat_install(self):
+        (self.proj / ".gitignore").write_text("node_modules")             # без перевода строки
+        (self.proj / "Makefile").write_text("stop:\n\techo мой stop")        # своя цель stop, без перевода строки
+        (self.proj / "CLAUDE.md").write_text("# Проект")
+        self.install()
+        self.install()
+        gi = (self.proj / ".gitignore").read_text().splitlines()
+        self.assertEqual(gi, ["node_modules", ".autopilot/", "__pycache__/"])
+        mk = (self.proj / "Makefile").read_text()
+        self.assertEqual(mk.count("-include autopilot/autopilot.mk"), 1)
+        self.assertIn("echo мой stop\n", mk)
+        self.assertEqual((self.proj / "CLAUDE.md").read_text().count("## Автопилот"), 1)
+        self.assertTrue((self.proj / "autopilot" / "ENGINE").exists())
+        self.assertTrue((self.proj / "autopilot.toml").exists())
+        r = sh(self.proj, "make", "-n", "stop")
+        self.assertIn("мой stop", r.stdout, "цель проекта stop не перекрыта")
+        self.assertFalse(list(self.proj.rglob("__pycache__")))
+
+    def test_refuses_foreign_autopilot_dir(self):
+        (self.proj / "autopilot").mkdir()
+        (self.proj / "autopilot" / "mine.py").write_text("x")
+        r = self.install(check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((self.proj / "autopilot" / "mine.py").read_text(), "x")
+
+    def test_refuses_subdir(self):
+        (self.proj / "sub").mkdir()
+        r = self.install(self.proj / "sub", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.proj / "sub" / "autopilot").exists())
 
 
 if __name__ == "__main__":

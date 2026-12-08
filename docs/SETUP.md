@@ -9,7 +9,7 @@
 
 | Что | Как поставить | Проверка |
 |---|---|---|
-| git, jq, Python 3.11+ | `brew install git jq python` | `python3 --version` |
+| git, jq, make, Python 3.11+ | `brew install git jq python` (make — из Xcode CLT) | `python3 --version` |
 | Claude Code | `curl -fsSL https://claude.ai/install.sh \| bash` | `claude -p "ответь ok"` |
 | Codex CLI | `npm i -g @openai/codex` (нужен Node 20+) | `codex exec -s read-only "ответь ok"` |
 | gh (для `ci.mode = "github"`) | `brew install gh` | `gh auth status` |
@@ -17,7 +17,7 @@
 | стек проекта | Go / Node / Flutter / … | `make verify` |
 
 Драйвер зовёт `claude`, `codex`, `git`, `gh`, `make` по имени: все должны быть в `PATH` того терминала,
-откуда запускается `make drive`, включая терминал Orca.
+откуда запускается `make ap-drive`, включая терминал Orca.
 
 ### 1.2. Входы
 
@@ -109,7 +109,7 @@ cd ~/work/my-project && git status            # git-репозиторий, чи
 ### 2.4. Самотесты и коммит
 
 ```bash
-make autopilot-test        # 16 сценариев: полный цикл, ревью, CI, парковка, лимиты, BLOCKED/resume
+make ap-test        # 28 тестов: полный цикл, ревью, CI, парковка, лимиты, публикация, установка
 git add autopilot autopilot.toml Makefile .gitignore CLAUDE.md docs
 git commit -m "автопилот"
 ```
@@ -178,6 +178,9 @@ criteria = ["M1-01: …", "M1-02: …"]
 
 Для `github`:
 1. `[git] push = true`, remote `origin` настроен, `gh auth status` зелёный.
+   В `[ci] workflows = ["ci"]` — обязательные workflow: драйвер ждёт успешный прогон каждого на точном SHA
+   ветки плана (упавший перезапускает один раз и ждёт именно новую попытку). Пусто — ждёт все прогоны на SHA
+   и ещё `settle_sec` после первого, чтобы не пропустить поздно стартовавший workflow.
 2. Workflow на push в `main` и `plan/**` — пример `templates/github/ci.yml`. Шаг job — ровно
    `make verify` (или `make ci-<job>`), без `|| true` и `continue-on-error`.
 3. Защита `main`: required checks = имена job; запрет force-push. Обязательные ревью PR не нужны:
@@ -193,7 +196,7 @@ Orca — рабочее место, а не оркестратор. Маршру
 Orca показывает репозиторий, worktree планов и вкладку с панелью.
 
 ```bash
-make orca
+make ap-orca
 ```
 
 Это то же, что:
@@ -208,8 +211,8 @@ $ORCA terminal create --worktree "path:$PWD" --title "Автопилот" \
 - CLI Orca вызывайте по полному пути: симлинк `/usr/local/bin/orca` бывает битым.
 - Worktree плана (`../<проект>-plan`) создаёт драйвер через `git worktree`; чтобы Orca его показывал,
   включите показ не-Orca worktree для репозитория (`$ORCA repo set --help`).
-- `make drive` запускает драйвер отдельной сессией процессов: закрытие вкладки, Orca или терминала
-  его не останавливает. Остановка — только `make stop`.
+- `make ap-drive` запускает драйвер отдельной сессией процессов: закрытие вкладки, Orca или терминала
+  его не останавливает. Остановка — только `make ap-stop`.
 - Панель только читает `.autopilot/` и git: состояние, BLOCKED и что делать, прогресс плана,
   последние действия текущей сессии, историю шагов, стоимость. Правка `dashboard.py` подхватывается на лету.
 
@@ -219,20 +222,23 @@ $ORCA terminal create --worktree "path:$PWD" --title "Автопилот" \
 
 ## 6. Первый запуск
 
+Если первый milestone интерактивный (`M0`, `interactive = true`), сначала закройте его тегом на `main`:
+`git tag -a M0-done -m "фундамент" main`. Иначе первый шаг остановится с `interactive`.
+
 ```bash
-make status                # «start M1-P1» — драйвер видит дорожную карту
-make drive STEP=1          # start: ветка plan/M1-P1 и worktree ../<проект>-plan
-make drive STEP=1          # plan: Claude пишет docs/plans/M1-P1.md
-make drive STEP=1          # review-plan: Codex → .autopilot/reviews/M1-P1-plan-r1-*.md
+make ap-status                # «start M1-P1» — драйвер видит дорожную карту
+make ap-drive STEP=1          # start: ветка plan/M1-P1 и worktree ../<проект>-plan
+make ap-drive STEP=1          # plan: Claude пишет docs/plans/M1-P1.md
+make ap-drive STEP=1          # review-plan: Codex → .autopilot/reviews/M1-P1-plan-r1-*.md
 ```
 
 После каждого шага смотрите:
-- `make status`;
+- `make ap-status`;
 - `.autopilot/log/*.jsonl` — stream-json сессии Claude (что делал, какие команды);
 - `.autopilot/reviews/*.md` — ответы Codex: первая строка `VERDICT:`, строки `BLOCKER <id>:`;
 - `git -C ../<проект>-plan log --format='%h %s%n%b'` — коммиты с трейлерами `Plan:`, `Task:`, `Fix:`.
 
-Когда план, первая задача и ревью выглядят разумно — `make drive` и панель (`make orca`).
+Когда план, первая задача и ревью выглядят разумно — `make ap-drive` и панель (`make ap-orca`).
 
 ## 7. Свои промпты и виды ревью
 
@@ -257,5 +263,5 @@ make drive STEP=1          # review-plan: Codex → .autopilot/reviews/M1-P1-pla
 | Ревью «не сходится» | ревьюер повторяет снятое или спор по вкусу | ответ в `.autopilot/answers/<план>.md`, `drive.py reopen`, неверное — `drive.py reject`; уточните нормы |
 | Сессия «додумала» бизнес-правило | правила нет в спеке | дополните спеку; решения «заказчика» — в `docs/open-questions.md` |
 | CI «не стартовал» (github) | раннеры офлайн, Mac спит, workflow не триггерится на `plan/**` | §4, `pmset` |
-| Автопилот сломал себя | сессия правила `autopilot/` | запрещено `--disallowedTools`; правки движка — только интерактивно + `make autopilot-test` |
-| Мерж конфликтует | в `main` правили руками параллельно | `sync` остановится с BLOCKED: влейте `main` в ветку плана вручную, `make resume` |
+| Автопилот сломал себя | сессия правила `autopilot/` | запрещено `--disallowedTools`; правки движка — только интерактивно + `make ap-test` |
+| Мерж конфликтует | в `main` правили руками параллельно | `sync` остановится с BLOCKED: влейте `main` в ветку плана вручную, `make ap-resume` |

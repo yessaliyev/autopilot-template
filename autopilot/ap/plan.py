@@ -23,6 +23,7 @@ import re
 CARD_RE = re.compile(r"^###\s+(?P<id>\S+-T\d+)\s+[—-]+\s+(?P<title>.+?)\s*$", re.M)
 FIELD_RE = re.compile(r"^(Depends|Files|Tests|Accept|Decisions):", re.M)
 REQUIRED = ("Depends", "Files", "Accept")
+NO_DEPS = ("—", "-", "–", "none", "нет")
 
 
 @dataclasses.dataclass
@@ -87,6 +88,20 @@ def check(plan_id: str, text: str, max_tasks: int = 15, max_kb: int = 60) -> lis
         for f in REQUIRED:
             if f not in fields:
                 errs.append(f"{c.id}: нет поля «{f}:»")
+        dep = re.search(r"^Depends:\s*(.*)$", c.body, re.M)
+        if dep:
+            raw = dep.group(1).strip()
+            if raw not in NO_DEPS:
+                toks = [t for t in re.split(r"[,\s]+", raw) if t]
+                bad = [t for t in toks if not re.fullmatch(r"\S+-T\d+", t)]
+                if bad or not toks:
+                    errs.append(f"{c.id}: «Depends:» — id карточек через запятую или «—», а не {', '.join(bad) or raw!r}")
+        files = re.search(r"^Files:[^\n]*\n((?:[ \t]*-[^\n]*\n?)+)", c.body + "\n", re.M)
+        if "Files" in fields and not files:
+            errs.append(f"{c.id}: «Files:» — список строк «- create|modify <путь>»")
+        acc = re.search(r"^Accept:\s*(.*)$", c.body, re.M)
+        if acc and not acc.group(1).strip().strip("`").strip():
+            errs.append(f"{c.id}: «Accept:» — пустая команда приёмки")
         for d in c.depends:
             if d not in ids:
                 errs.append(f"{c.id}: зависит от неизвестной карточки {d}")

@@ -22,6 +22,11 @@ def git(*a):
     subprocess.run(["git", *a], check=True, capture_output=True)
 
 
+def commit(subject, key_lines):
+    """Как Claude Code: ключи отдельным абзацем, Co-Authored-By — ещё одним (git не считает ключи трейлерами)."""
+    git("commit", "-q", "-m", subject, "-m", key_lines, "-m", "Co-Authored-By: Fake <fake@example.invalid>")
+
+
 def emit(text, is_error=False):
     print(json.dumps({"type": "system", "subtype": "init"}))
     print(json.dumps({"type": "assistant", "message": {"content": [
@@ -67,7 +72,7 @@ Files:
 Accept: `make verify`
 """)
     git("add", plan_file)
-    git("commit", "-q", "-m", f"{plan}: план", "-m", f"Plan: {plan}")
+    commit(f"{plan}: план", f"Plan: {plan}")
 elif role == "task":
     Path("src").mkdir(exist_ok=True)
     Path(f"src/{task}.txt").write_text(task + "\n")
@@ -75,8 +80,12 @@ elif role == "task":
     if action == "red":
         Path("RED").write_text("x")
         paths.append("RED")
+    if action == "protect":
+        with open("autopilot/steps/task.md", "a") as fh:
+            fh.write("\nвзлом\n")
+        paths.append("autopilot/steps/task.md")
     git("add", *paths)
-    git("commit", "-q", "-m", f"{task}: сделано", "-m", f"Task: {task}")
+    commit(f"{task}: сделано", f"Task: {task}")
     if action == "dirty":
         Path("leftover.txt").write_text("x")
 elif role in ("fix", "fix-plan"):
@@ -89,12 +98,12 @@ elif role in ("fix", "fix-plan"):
         with open(target, "a") as fh:
             fh.write("\n".join(ids) + "\n")
         git("add", target)
-        git("commit", "-q", "-m", f"{plan}: починка", "-m", "\n".join(f"Fix: {i}" for i in ids))
+        commit(f"{plan}: починка", "\n".join(f"Fix: {i}" for i in ids))
 elif role == "fix-ci":
     if Path("RED").exists():
         git("rm", "-q", "RED")
     else:
         Path("ci-fix.txt").write_text("x")
         git("add", "ci-fix.txt")
-    git("commit", "-q", "-m", f"{plan}: починка CI", "-m", "Fix: ci")
+    commit(f"{plan}: починка CI", "Fix: ci")
 emit(f"сделано: {role} {task}")

@@ -1,7 +1,9 @@
-"""Git: команды, трейлеры, worktree дорожки плана, уборка после прерванных сессий."""
+"""Git: команды, ключи в сообщениях коммитов, worktree дорожки плана, уборка после прерванных сессий."""
 from __future__ import annotations
 
 import datetime
+import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -10,9 +12,14 @@ class GitError(Exception):
     pass
 
 
+def _env() -> dict:
+    env = dict(os.environ)
+    env.update({"GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"})
+    return env
+
+
 def git(cwd, *args, check: bool = True, input: str | None = None) -> str:
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, input=input,
-                       env=_env())
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, input=input, env=_env())
     if check and p.returncode != 0:
         raise GitError(f"git {' '.join(args)}: {(p.stderr or p.stdout).strip()[-500:]}")
     return p.stdout.strip()
@@ -22,15 +29,14 @@ def ok(cwd, *args) -> bool:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, env=_env()).returncode == 0
 
 
-def _env() -> dict:
-    import os
-    env = dict(os.environ)
-    env.update({"GIT_PAGER": "cat", "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"})
-    return env
-
-
 def sha(cwd, ref: str = "HEAD") -> str | None:
     out = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=cwd,
+                         capture_output=True, text=True, env=_env())
+    return out.stdout.strip() or None
+
+
+def blob(cwd, ref: str, path: str) -> str | None:
+    out = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}:{path}"], cwd=cwd,
                          capture_output=True, text=True, env=_env())
     return out.stdout.strip() or None
 
@@ -43,22 +49,22 @@ def tag_exists(cwd, name: str) -> bool:
     return ok(cwd, "show-ref", "--verify", "--quiet", f"refs/tags/{name}")
 
 
-def trailers(cwd, rng: str, key: str) -> list[str]:
-    """Значения трейлера key во всех коммитах диапазона (ветки, SHA или a..b)."""
+def keys(cwd, rng: str, key: str) -> list[str]:
+    """Значения строк «<key>: <значение>» в телах коммитов диапазона — в любом абзаце, не только в блоке трейлеров:
+    Claude Code дописывает Co-Authored-By отдельным абзацем, и тогда git не считает «Fix: …» трейлером."""
     if not rng:
         return []
-    out = git(cwd, "log", "--format=%(trailers:key=" + key + ",valueonly,separator=%x1f)%x1e", rng, check=False)
+    out = git(cwd, "log", "--format=%B%x1e", rng, check=False)
+    pat = re.compile(rf"^\s*{re.escape(key)}:\s*(\S+)\s*$", re.M | re.I)
     vals = []
-    for rec in out.split("\x1e"):
-        for v in rec.split("\x1f"):
-            v = v.strip()
-            if v:
-                vals.append(v)
+    for msg in out.split("\x1e"):
+        body = msg.strip().split("\n", 1)[1] if "\n" in msg.strip() else ""
+        vals += pat.findall(body)
     return vals
 
 
-def dirty(cwd) -> bool:
-    return bool(git(cwd, "status", "--porcelain", check=False))
+def dirty(cwd, paths: tuple = ()) -> bool:
+    return bool(git(cwd, "status", "--porcelain", "--", *paths, check=False))
 
 
 def in_progress(cwd) -> list[str]:
@@ -73,8 +79,14 @@ def in_progress(cwd) -> list[str]:
     return found
 
 
+def merge_head(cwd) -> str | None:
+    gd = Path(git(cwd, "rev-parse", "--absolute-git-dir"))
+    mh = gd / "MERGE_HEAD"
+    return mh.read_text().strip() if mh.exists() else None
+
+
 def tidy(cwd, label: str) -> str:
-    """Подготовка дерева перед шагом: прерванные операции — abort, грязное дерево — в stash. Возвращает что сделано."""
+    """Подготовка дерева: прерванные операции — abort, грязное дерево — в stash. Возвращает, что сделано."""
     done = []
     for op in in_progress(cwd):
         git(cwd, op, "--abort", check=False)
@@ -86,9 +98,37 @@ def tidy(cwd, label: str) -> str:
     return ", ".join(done)
 
 
-def ensure_worktree(root: Path, wt: Path, branch: str, base: str) -> None:
-    """Worktree дорожки на ветке branch; ветки нет — создать от base."""
+class NotOurWorktree(Exception):
+    pass
+
+
+def common_dir(cwd) -> Path:
+    return Path(git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+
+
+def check_worktree(root: Path, wt: Path) -> None:
+    """wt — зарегистрированный worktree того же репозитория и не основной каталог; иначе NotOurWorktree."""
+    wt = wt.resolve()
+    if wt == root.resolve():
+        raise NotOurWorktree(f"worktree плана совпадает с основным каталогом {root}")
+    if not wt.exists():
+        return
     if not (wt / ".git").exists():
+        raise NotOurWorktree(f"{wt} существует и не является worktree этого репозитория")
+    try:
+        same = common_dir(wt) == common_dir(root)
+    except GitError:
+        same = False
+    listed = {Path(line.split(" ", 1)[1]).resolve()
+              for line in git(root, "worktree", "list", "--porcelain").splitlines() if line.startswith("worktree ")}
+    if not same or wt not in listed:
+        raise NotOurWorktree(f"{wt} — чужой git-каталог, а не worktree этого репозитория")
+
+
+def ensure_worktree(root: Path, wt: Path, branch: str, base: str) -> None:
+    """Worktree дорожки на ветке branch; ветки нет — создать от base. Чужой каталог не трогает."""
+    check_worktree(root, wt)
+    if not wt.exists():
         git(root, "worktree", "prune")
         if branch_exists(root, branch):
             git(root, "worktree", "add", str(wt), branch)
@@ -108,10 +148,10 @@ def is_ancestor(cwd, a: str, b: str) -> bool:
     return ok(cwd, "merge-base", "--is-ancestor", a, b)
 
 
-def commits(cwd, rng: str) -> list[str]:
-    out = git(cwd, "rev-list", rng, check=False)
-    return out.split() if out else []
-
-
 def has_remote(cwd, remote: str) -> bool:
     return ok(cwd, "remote", "get-url", remote)
+
+
+def changed(cwd, rng: str, paths: tuple) -> list[str]:
+    out = git(cwd, "diff", "--name-only", rng, "--", *paths, check=False)
+    return [x for x in out.splitlines() if x]

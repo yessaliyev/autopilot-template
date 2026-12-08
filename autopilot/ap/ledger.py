@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import datetime
 import json
+import threading
 from pathlib import Path
+
+_lock = threading.Lock()
 
 
 class Ledger:
@@ -13,7 +16,7 @@ class Ledger:
     def add(self, kind: str, **data) -> dict:
         rec = {"ts": datetime.datetime.now().isoformat(timespec="seconds"), "kind": kind, **data}
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path, "a", encoding="utf-8") as fh:
+        with _lock, open(self.path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         return rec
 
