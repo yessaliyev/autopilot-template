@@ -40,12 +40,14 @@ def cmd_run(args) -> int:
     d = driver()
 
     def on_signal(signum, _frame):
-        proc.STOP_EVENT.set()          # прервать ожидания (лимит, CI, пауза) во всех потоках
-        proc.stop_running(grace=5)     # и сразу погасить сессии, не дожидаясь потоков ревью
+        if proc.STOP_EVENT.is_set():   # повторный сигнал не прерывает уборку
+            return
+        proc.STOP_EVENT.set()          # прервать ожидания во всех потоках; сессии гасит поток-сторож
         raise SystemExit(130)
 
     try:
         with proc.single(d.state / "drive.lock"):
+            proc.stop_on_event(grace=5)
             signal.signal(signal.SIGTERM, on_signal)
             signal.signal(signal.SIGHUP, on_signal)
             caff = None

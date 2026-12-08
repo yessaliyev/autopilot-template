@@ -26,7 +26,7 @@
 | `kind` | Когда | Что сделать |
 |---|---|---|
 | `owner_question` | сессия закончила ответ строкой `OWNER: …` | `python3 autopilot/drive.py answer <план> "<ответ>"` → `make ap-resume`. Ответ уйдёт в промпт следующей сессии плана и в ревью |
-| `review_stuck` | ревью не сошлось: `max_rounds` раундов или `max_repeats` раундов подряд с `[repeat]` | прочитать отчёт (путь в `reason`). Решение — `drive.py answer`; дать ещё раунды — `drive.py reopen <план> <вид> --reason "…"`; находка неверна — `drive.py reject <план> <ID> --reason "…"`. Затем `make ap-resume` |
+| `review_stuck` | ревью не сошлось: `max_rounds` раундов или `max_repeats` раундов подряд с `[repeat]` | прочитать отчёт (путь в `reason`). Решение — `drive.py answer`; дать ещё раунды — `drive.py reopen <план> <вид> --reason "…"`; находка неверна — `drive.py reject <план> <ID> --reason "…"` (отклонены все находки раунда — план идёт дальше; только часть — нужен ещё `reopen`). Затем `make ap-resume` |
 | `parked` | у задачи кончились попытки, зависимые задачи стоят | черновик — ветка `parked/<задача>-<n>`, логи — `.autopilot/log/`. Уточнить карточку или ответить (`drive.py answer`), вернуть — `drive.py unpark <план> <задача> --reason "…"`, `make ap-resume` |
 | `verify_red` | CI красный `ci.red_in_row` раз подряд | лог — в `reason`. Починить руками в worktree плана (`../<проект>-plan`), закоммитить, `make ap-resume` |
 | `interactive` | milestone с `interactive = true` | сделать руками в `main`, `git tag -a <M>-done -m "…" main`, `make ap-resume` |
@@ -46,7 +46,7 @@
 - Бизнес-решение, которое должно жить дольше плана, — в `docs/open-questions.md` или спеку,
   коммитом в `main`.
 - Отказ по находке ревью — `drive.py reject <план> <ID> --reason "…"`: ревьюер больше её не поднимет,
-  при слиянии отказ попадёт в `docs/review-exceptions.md`.
+  отказ попадёт в `docs/review-exceptions.md` ветки плана до CI (шаг `record`).
 
 ## Ручные правки во время работы
 

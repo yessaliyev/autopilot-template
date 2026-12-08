@@ -66,6 +66,11 @@ class Units(unittest.TestCase):
         errs = planmod.check("M1-P1", empty)
         self.assertTrue(any("Files" in e for e in errs), errs)
         self.assertTrue(any("Accept" in e for e in errs), errs)
+        # «-» без операции и пути; пустой Accept не захватывает следующее поле
+        dash = PLAN.replace("Files:\n- create a.py\nAccept: `make verify`", "Files:\n-\nAccept:\nDecisions: x")
+        errs = planmod.check("M1-P1", dash)
+        self.assertTrue(any("Files" in e for e in errs), errs)
+        self.assertTrue(any("Accept" in e for e in errs), errs)
 
     def test_verdict(self):
         self.assertEqual(agents.verdict("VERDICT: passed"), "passed")
@@ -89,6 +94,8 @@ class Units(unittest.TestCase):
         with self.assertRaises(config.ConfigError):
             config.Config(Path("/tmp"), {"ci": {"mode": "github"}, "git": {"push": False}})
         config.Config(Path("/tmp"), {"review": {"kinds": ["review", "review-arch"]}})
+        with self.assertRaises(config.ConfigError, msg="устаревший ci.workflow не теряется молча"):
+            config.Config(Path("/tmp"), {"ci": {"workflow": "release.yml"}})
 
 
 TOML = """
@@ -246,6 +253,13 @@ class E2E(unittest.TestCase):
         self.assertTrue(all(a[a.index("-m") + 1] == "gpt-6.1-sol" for a in cargv))
         self.assertEqual(json.loads(self.drive("status", "--json").stdout)["state"], "done")
 
+    def test_plan_edit_after_tasks_not_rereviewed(self):
+        self.make({"codex": {"review-review": ["blockers", "passed"]}, "claude": {"fix": ["plan"]}})
+        self.run_all()
+        self.assert_all_done()
+        plan_reviews = [r for r in self.ledger("review") if r["plan"] == "M1-P1" and r["stage"] == "plan"]
+        self.assertEqual(len(plan_reviews), 1, "правка плана в fix не запускает ревью плана заново")
+
     def test_red_ci_then_fix_ci(self):
         self.make({"claude": {"task:M1-P1-T01": ["red"]}})
         self.run_all()
@@ -291,6 +305,30 @@ class E2E(unittest.TestCase):
         self.assertTrue(sh(self.proj, "git", "rev-parse", "--verify", att[0]["ref"]).stdout.strip())
         tasks = [r for r in self.ledger("session") if r.get("task") == "M1-P1-T01"]
         self.assertEqual(len(tasks), 2, "грязная попытка не засчитана — вторая сессия")
+
+    def test_interrupted_dirty_task_not_accepted(self):
+        """Авария посреди задачи: коммит с Task: есть, но в дереве недоделанное — попытка не принимается."""
+        self.make({"claude": {"task:M1-P1-T01": ["noop"]}})
+        for _ in range(10):
+            if json.loads(self.drive("status", "--json").stdout)["state"] == "task":
+                break
+            self.drive("run", "--once")
+        wt = self.tmp / "toy-plan"
+        base = sh(wt, "git", "rev-parse", "HEAD").stdout.strip()
+        counters = self.proj / ".autopilot" / "counters.json"
+        c = json.loads(counters.read_text()) if counters.exists() else {}
+        c.setdefault("task_base", {})["M1-P1-T01"] = base
+        counters.write_text(json.dumps(c))
+        (wt / "half.py").write_text("x = 1\n")
+        sh(wt, "git", "add", "half.py")
+        sh(wt, "git", "commit", "-q", "-m", "половина", "-m", "Task: M1-P1-T01")
+        (wt / "half.py").write_text("x = 2  # недописано\n")
+        self.run_all()
+        self.assert_all_done()
+        att = self.ledger("attempt")
+        self.assertEqual(att[0]["reason"], "грязное дерево прерванной попытки")
+        sessions = [r for r in self.ledger("session") if r.get("task") == "M1-P1-T01"]
+        self.assertEqual(len(sessions), 2, "noop не принят по старому Task:, понадобилась вторая сессия")
 
     def test_protected_files_reverted(self):
         self.make({"claude": {"task:M1-P1-T01": ["protect"]}})
@@ -407,6 +445,25 @@ class E2E(unittest.TestCase):
         remote_tags = sh(self.tmp / "origin.git", "git", "tag").stdout.split()
         self.assertIn("M2-done", remote_tags)
 
+    def test_github_ci_same_name_workflows_not_merged(self):
+        """Два workflow с одним name: упавший с меньшим databaseId не скрыт зелёным."""
+        run = lambda i, wf, concl, att=1: {"databaseId": i, "workflowDatabaseId": wf, "status": "completed",  # noqa
+                                           "conclusion": concl, "name": "ci", "workflowName": "ci", "attempt": att}
+        lists = [[run(80, 1, "failure"), run(81, 2, "success")], [run(80, 1, "failure", 2), run(81, 2, "success")]]
+        self.make({"gh": {"lists": lists}}, ci="github", push=True)
+        self.run_all()
+        self.assert_all_done()
+        ci = [r["ok"] for r in self.ledger("ci") if r["plan"] == "M1-P1"]
+        self.assertEqual(ci[:2], [False, True])
+
+    def test_unpublished_tag_found_without_ledger(self):
+        self.make({}, push=True)
+        sh(self.proj, "git", "push", "-q", "origin", ":refs/tags/M0-done")   # тег владельца не дошёл до remote
+        self.run_all()
+        self.assert_all_done()
+        remote_tags = sh(self.tmp / "origin.git", "git", "tag").stdout.split()
+        self.assertEqual(sorted(remote_tags), ["M0-done", "M1-done", "M2-done"])
+
     def test_github_ci_red_after_rerun(self):
         red = [{"databaseId": 70, "status": "completed", "conclusion": "failure", "name": "verify",
                 "workflowName": "verify", "attempt": a} for a in (1, 1, 2)]
@@ -465,6 +522,20 @@ class Install(unittest.TestCase):
         r = self.install(check=False)
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual((self.proj / "autopilot" / "mine.py").read_text(), "x")
+
+    def test_refuses_self_install(self):
+        copy = self.tmp / "tpl"
+        shutil.copytree(TEMPLATE, copy, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        sh(copy, "git", "init", "-q", "-b", "main")
+        r = sh(copy, "bash", str(copy / "install.sh"), ".", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue((copy / "autopilot" / "ENGINE").exists(), "исходник шаблона не удалён")
+
+    def test_upgrades_legacy_install_without_engine_marker(self):
+        self.install()
+        (self.proj / "autopilot" / "ENGINE").unlink()
+        self.install()
+        self.assertTrue((self.proj / "autopilot" / "ENGINE").exists())
 
     def test_refuses_subdir(self):
         (self.proj / "sub").mkdir()

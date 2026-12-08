@@ -28,7 +28,7 @@ git.push и main впереди remote / тег не опубликован → 
   для каждого плана без «Plan-Done: <P>» в main:
     нет ветки plan/P                            → start       (драйвер: ветка + worktree)
     нет плана или plan-check с ошибками          → plan        (Claude)
-    review.plan: ревью текущей версии плана      → review-plan (Codex) | fix-plan (Claude) | owner(review_stuck)
+    review.plan, задач ещё не принято: ревью    → review-plan (Codex) | fix-plan (Claude) | owner(review_stuck)
     задача не сделана, не в парковке, Depends ✓  → task        (Claude)
     остались несделанные                         → owner(parked)
     отказы ревью не записаны в ветке             → record      (драйвер: docs/review-exceptions.md)
@@ -48,7 +48,8 @@ git.push и main впереди remote / тег не опубликован → 
 ## 3. Состояние вида ревью
 
 Каждая запись `review` в ledger хранит `ident` — что именно проверено: для кода — SHA ветки,
-для ревью плана — blob файла плана (задачи меняют HEAD, но не план).
+для ревью плана — blob файла плана (задачи меняют HEAD, но не план). Ревью плана — ворота до первой
+принятой задачи: потом правки плана (например, решения из починок) проверяет ревью кода в общем диффе.
 
 | Последняя запись | Итог |
 |---|---|

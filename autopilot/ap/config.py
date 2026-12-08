@@ -107,6 +107,9 @@ class Config:
             raise ConfigError(f"ci.mode: local | github | none, а не {self.ci['mode']!r}")
         if self.ci["mode"] == "github" and not self.git["push"]:
             raise ConfigError("ci.mode = github требует git.push = true")
+        if "workflow" in self.ci:
+            raise ConfigError("ci.workflow устарел: укажите ci.workflows = [\"<имя workflow из поля name:>\"] — "
+                              "драйвер ждёт успешный прогон каждого из них на SHA ветки плана")
         if not isinstance(self.ci["workflows"], list):
             raise ConfigError("ci.workflows — список имён workflow")
         kinds = self.review["kinds"]

@@ -48,6 +48,17 @@ def stop_group(pgid: int, grace: float = 30) -> bool:
     return False
 
 
+def stop_on_event(grace: float = 5) -> threading.Thread:
+    """Поток-сторож: по STOP_EVENT гасит запущенные группы. Обработчик сигнала только ставит событие —
+    так он не берёт _lock, который может держать прерванный им же поток."""
+    def watch():
+        STOP_EVENT.wait()
+        stop_running(grace=grace)
+    t = threading.Thread(target=watch, name="stop-watch", daemon=True)
+    t.start()
+    return t
+
+
 def stop_running(grace: float = 10) -> None:
     """Остановить группы, запущенные этим процессом (все потоки)."""
     with _lock:
@@ -68,10 +79,24 @@ def stop_recorded(state: Path) -> None:
         return
     for rec in d.iterdir():
         if rec.name.isdigit() and int(rec.name) > 1:
+            pg = int(rec.name)
             started = rec.read_text(encoding="utf-8").strip()
-            if started and _start_time(int(rec.name)) == started:
-                stop_group(int(rec.name), grace=10)
+            leader = _start_time(pg)
+            # лидер жив — группа наша, только если время старта совпало (PID не переиспользован);
+            # лидер вышел — пока жив хоть один член группы, её id не может достаться другому процессу
+            if (leader and leader == started) or (not leader and _group_alive(pg)):
+                stop_group(pg, grace=10)
         rec.unlink(missing_ok=True)
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
 
 
 def run_group(cmd: list, cwd, stdin_text: str | None, out_path: Path, err_path: Path | None, timeout: int, env: dict,
@@ -90,6 +115,9 @@ def run_group(cmd: list, cwd, stdin_text: str | None, out_path: Path, err_path: 
         rec.write_text(_start_time(p.pid), encoding="utf-8")
         with _lock:
             _running[p.pid] = rec
+            stopping = STOP_EVENT.is_set()   # STOP пришёл между проверкой и регистрацией: stop_running нас не видел
+        if stopping:
+            stop_group(p.pid, grace=5)
         timed = False
         try:
             p.communicate(input=stdin_text, timeout=timeout)

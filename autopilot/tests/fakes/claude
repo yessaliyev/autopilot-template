@@ -94,7 +94,7 @@ elif role in ("fix", "fix-plan"):
             subprocess.run([sys.executable, "autopilot/drive.py", "reject", plan, i, "--reason", "неверно"], check=True,
                            capture_output=True)
     elif ids:
-        target = plan_file if role == "fix-plan" else "fixes.txt"
+        target = plan_file if role == "fix-plan" or action == "plan" else "fixes.txt"   # plan: дописать решение в план
         with open(target, "a") as fh:
             fh.write("\n".join(ids) + "\n")
         git("add", target)

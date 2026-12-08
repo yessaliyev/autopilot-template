@@ -2,7 +2,7 @@
 # Установка или обновление автопилота в проект: ./install.sh <путь к git-репозиторию проекта>
 # Копирует движок autopilot/ (перезаписывает), а файлы проекта создаёт, только если их нет.
 set -euo pipefail
-SRC="$(cd "$(dirname "$0")" && pwd)"
+SRC="$(cd "$(dirname "$0")" && pwd -P)"
 [ $# -eq 1 ] || { echo "использование: $0 <путь к проекту>"; exit 2; }
 DST="$(cd "$1" && pwd -P)"
 top="$(git -C "$DST" rev-parse --show-toplevel 2>/dev/null || true)"
@@ -11,7 +11,9 @@ top="$(git -C "$DST" rev-parse --show-toplevel 2>/dev/null || true)"
 gd="$(git -C "$DST" rev-parse --path-format=absolute --git-dir)"
 cd_="$(git -C "$DST" rev-parse --path-format=absolute --git-common-dir)"
 [ "$gd" = "$cd_" ] || { echo "$DST — дополнительный worktree; ставьте в основной каталог репозитория"; exit 1; }
-if [ -e "$DST/autopilot" ] && [ ! -f "$DST/autopilot/ENGINE" ]; then
+[ "$SRC" != "$DST" ] || { echo "$DST — сам шаблон; укажите каталог проекта"; exit 1; }
+if [ -e "$DST/autopilot" ] && [ ! -f "$DST/autopilot/ENGINE" ] && \
+   { [ ! -f "$DST/autopilot/ap/driver.py" ] || ! grep -q "Маршрут — код" "$DST/autopilot/ap/driver.py" 2>/dev/null; }; then
   echo "в $DST уже есть autopilot/, и это не движок шаблона (нет autopilot/ENGINE) — ничего не трогаю."
   echo "переименуйте свой каталог autopilot/ и запустите установку снова."
   exit 1

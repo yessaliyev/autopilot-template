@@ -97,9 +97,12 @@ def check(plan_id: str, text: str, max_tasks: int = 15, max_kb: int = 60) -> lis
                 if bad or not toks:
                     errs.append(f"{c.id}: «Depends:» — id карточек через запятую или «—», а не {', '.join(bad) or raw!r}")
         files = re.search(r"^Files:[^\n]*\n((?:[ \t]*-[^\n]*\n?)+)", c.body + "\n", re.M)
-        if "Files" in fields and not files:
-            errs.append(f"{c.id}: «Files:» — список строк «- create|modify <путь>»")
-        acc = re.search(r"^Accept:\s*(.*)$", c.body, re.M)
+        bad_files = [ln.strip() for ln in (files.group(1).splitlines() if files else [])
+                     if ln.strip() and not re.fullmatch(r"-\s+(create|modify|delete)\s+\S.*", ln.strip())]
+        if "Files" in fields and (not files or bad_files):
+            errs.append(f"{c.id}: «Files:» — список строк «- create|modify|delete <путь>»"
+                        + (f", а не {bad_files[0]!r}" if bad_files else ""))
+        acc = re.search(r"^Accept:[ \t]*(.*)$", c.body, re.M)
         if acc and not acc.group(1).strip().strip("`").strip():
             errs.append(f"{c.id}: «Accept:» — пустая команда приёмки")
         for d in c.depends:

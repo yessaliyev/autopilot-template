@@ -36,6 +36,7 @@ Depends: —
 Files:
 - create <путь>
 - modify <путь>
+- delete <путь>
 Tests: <таблица | Случай | Дано | Ожидание |>
 Accept: `<команда, которая доказывает задачу>`
 Decisions: <неочевидные решения; для UI — состояния loading/empty/error>

@@ -65,6 +65,7 @@ class Driver:
         self.remote = cfg.git["remote"]
         self.push = bool(cfg.git["push"])
         self._clock = threading.RLock()
+        self.remote_tags: set | None = None   # теги на remote (ls-remote), когда git.push
 
     # --- служебное -------------------------------------------------------------------------------
     def log(self, msg: str) -> None:
@@ -200,7 +201,10 @@ class Driver:
                 break
             streak += 1
         allowed = rv["max_rounds"] + sum(int(x.get("extra", 0)) for x in reopens)
-        if r["round"] != reopened_round and (blocker_rounds >= allowed or streak >= rv["max_repeats"]):
+        rejected = {x["id"] for x in self.ledger.rejects(plan)}
+        all_rejected = bool(r.get("blockers")) and set(r["blockers"]) <= rejected
+        if r["round"] != reopened_round and not all_rejected and (blocker_rounds >= allowed or
+                                                                   streak >= rv["max_repeats"]):
             return "stuck", r["round"], r
         if not self.ledger.last("fixed", plan=plan, stage=stage, round=r["round"]):
             return "fix", r["round"], r
@@ -235,13 +239,22 @@ class Driver:
         if local != remote and not gitx.is_ancestor(self.root, local, remote):
             return State("owner", kind="diverged", reason=f"{self.main} и {self.remote}/{self.main} разошлись",
                          need=f"сведите {self.main} с {self.remote}/{self.main} вручную, затем make ap-resume")
-        pushed = {r["tag"] for r in self.ledger.all("tag_pushed")}
-        for m in self.cfg.milestones:
-            tag = f"{m.id}-done"
-            if tag not in pushed and gitx.tag_exists(self.root, tag) and self.ledger.last("milestone_done",
-                                                                                         milestone=m.id):
-                return State("publish", milestone=m.id)
+        for tag in self.unpublished_tags():
+            return State("publish", milestone=tag.removesuffix("-done"))
         return None
+
+    def unpublished_tags(self) -> list[str]:
+        """Теги <M>-done на main, которых нет на remote (по ls-remote в preflight/publish, не по журналу)."""
+        if self.remote_tags is None:
+            return []
+        return [f"{m.id}-done" for m in self.cfg.milestones
+                if gitx.tag_exists(self.root, f"{m.id}-done") and f"{m.id}-done" not in self.remote_tags
+                and gitx.is_ancestor(self.root, f"{m.id}-done^{{commit}}", self.main)]
+
+    def fetch_remote_tags(self) -> None:
+        out = gitx.git(self.root, "ls-remote", "--tags", self.remote)
+        self.remote_tags = {ln.split("refs/tags/", 1)[1].removesuffix("^{}") for ln in out.splitlines()
+                            if "refs/tags/" in ln}
 
     # --- вычисление состояния -------------------------------------------------------------------
     def compute(self) -> State:
@@ -280,7 +293,10 @@ class Driver:
         text = self.plan_text(plan)
         if text is None or self.plan_errors(plan, text):
             return S("plan")
-        if self.cfg.review["plan"]:
+        started = bool(self.done_tasks(plan)) and any(r["verdict"] == "passed" for r in
+                                                      self.ledger.all("review", plan=plan, stage="plan"))
+        if self.cfg.review["plan"] and not started:
+            # ревью плана — ворота до первой принятой задачи; дальше правки плана идут в дифф ревью кода
             st, rnd, _ = self.stage_status(plan, "plan")
             if st == "stuck":
                 return self.stuck(plan, milestone, "plan", rnd)
@@ -351,6 +367,7 @@ class Driver:
                           f"git remote add {self.remote} <url> или git.push = false; затем make ap-resume", "config")
         if self.push:
             gitx.git(self.root, "fetch", self.remote, "--prune", "--tags")
+            self.fetch_remote_tags()
 
     def run(self, once: bool = False, max_steps: int = 500) -> int:
         proc.stop_recorded(self.state)
@@ -550,8 +567,12 @@ class Driver:
 
     def do_task(self, st: State) -> None:
         gitx.ensure_worktree(self.root, self.wt, self.branch(st.plan), self.main)
+        resumed = self.base("task_base", st.task) is not None
         base = self.base("task_base", st.task, gitx.sha(self.wt))
         key = f"task:{st.task}"
+        if resumed and gitx.dirty(self.wt):
+            # прерванная попытка оставила незакоммиченное: её «Task:» не засчитываем — ветку к базе
+            self.drop_attempt(st, base, "грязное дерево прерванной попытки")
         # приёмка после аварии: прошлая сессия закоммитила задачу, а драйвер не успел её принять
         if not gitx.dirty(self.wt) and st.task in gitx.keys(self.wt, f"{base}..HEAD", "Task"):
             self.base("task_base", st.task, pop=True)
@@ -570,22 +591,24 @@ class Driver:
         if not sess:
             return
         if gitx.dirty(self.wt):
-            # недоделанная задача: остатки и коммиты попытки — в ref, ветка — к базе, чтобы «Task:» не засчитался
-            head = gitx.sha(self.wt)
-            n = len(self.ledger.all("attempt", task=st.task)) + 1
-            ref = f"refs/autopilot/attempts/{st.task}-{n}"
-            gitx.git(self.root, "update-ref", ref, head)
-            gitx.tidy(self.wt, st.task)
-            gitx.git(self.wt, "reset", "-q", "--hard", base)
-            self.ledger.add("attempt", plan=st.plan, task=st.task, ref=ref, reason="грязное дерево после сессии")
-            self.log(f"{st.task}: сессия оставила незакоммиченные изменения — попытка откатана к базе, "
-                     f"коммиты — {ref}, остатки — stash")
+            self.drop_attempt(st, base, "грязное дерево после сессии")
             return
         if st.task not in gitx.keys(self.wt, f"{base}..HEAD", "Task"):
             self.log(f"{st.task}: нет коммита с «Task: {st.task}»")
             return
         self.base("task_base", st.task, pop=True)
         self.accepted(st, "task")
+
+    def drop_attempt(self, st: State, base: str, why: str) -> None:
+        """Недоделанная задача: коммиты попытки — в ref, остатки — в stash, ветка — к базе, чтобы «Task:» не засчитался."""
+        head = gitx.sha(self.wt)
+        n = len(self.ledger.all("attempt", task=st.task)) + 1
+        ref = f"refs/autopilot/attempts/{st.task}-{n}"
+        gitx.git(self.root, "update-ref", ref, head)
+        gitx.tidy(self.wt, st.task)
+        gitx.git(self.wt, "reset", "-q", "--hard", base)
+        self.ledger.add("attempt", plan=st.plan, task=st.task, ref=ref, reason=why)
+        self.log(f"{st.task}: {why} — попытка откатана к базе, коммиты — {ref}, остатки — stash")
 
     def park(self, st: State, base: str, why: str) -> None:
         head = gitx.sha(self.wt)
@@ -742,7 +765,7 @@ class Driver:
 
     def gh_runs(self, head: str, branch: str) -> list | None:
         cmd = ["gh", "run", "list", "--commit", head, "--branch", branch, "-L", "100", "--json",
-               "databaseId,status,conclusion,name,workflowName,attempt"]
+               "databaseId,status,conclusion,name,workflowName,workflowDatabaseId,attempt"]
         p = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True)
         if p.returncode != 0:
             self.log(f"gh run list: {p.stderr.strip()[-200:]}")
@@ -770,20 +793,21 @@ class Driver:
             if runs is None:
                 proc.pause(poll)
                 continue
-            latest: dict[str, dict] = {}
+            latest: dict = {}   # workflow (id, иначе имя) → последний прогон; одноимённые workflow не сливаются
             for r in runs:
-                name = r.get("workflowName") or r.get("name")
-                if name not in latest or r["databaseId"] > latest[name]["databaseId"]:
-                    latest[name] = r
+                wid = r.get("workflowDatabaseId") or r.get("workflowName") or r.get("name")
+                if wid not in latest or r["databaseId"] > latest[wid]["databaseId"]:
+                    latest[wid] = r
+            wname = lambda r: r.get("workflowName") or r.get("name")  # noqa: E731
             if required:
-                missing = [w for w in required if w not in latest]
+                missing = [w for w in required if not any(wname(r) == w for r in latest.values())]
                 if missing:
                     if elapsed > self.cfg.ci["start_timeout_min"] * 60:
                         raise Blocked(f"workflow {', '.join(missing)} не стартовал на {head[:8]}",
                                       f"проверьте триггеры на push в {branch} и раннеры, затем make ap-resume")
                     proc.pause(poll)
                     continue
-                watch = [latest[w] for w in required]
+                watch = [r for r in latest.values() if wname(r) in required]   # все workflow с этим именем
             else:
                 if not latest:
                     if elapsed > self.cfg.ci["start_timeout_min"] * 60:
@@ -869,13 +893,17 @@ class Driver:
         if not gitx.is_ancestor(self.root, self.main, self.branch(st.plan)):
             return   # main ушёл вперёд — следующий проход сделает sync
         self.require_clean_main()
+        if self.wt.exists():
+            gitx.check_worktree(self.root, self.wt)   # чужой каталог на месте worktree → NotOurWorktree → BLOCKED
         p = self.cfg.plan(st.plan)
         gitx.git(self.root, "merge", "--no-ff", "-q", "-m", f"{st.plan}: план исполнен", "-m", p.title,
                  "-m", f"Plan-Done: {st.plan}", self.branch(st.plan))
         if gitx.git(self.root, "rev-parse", "HEAD^{tree}") != gitx.git(self.root, "rev-parse",
                                                                          f"{self.branch(st.plan)}^{{tree}}"):
             raise Blocked("дерево слияния отличается от проверенного дерева плана", "разберитесь вручную", "git")
-        gitx.git(self.wt, "checkout", "-q", "--detach", check=False)
+        if self.wt.exists() and gitx.git(self.wt, "symbolic-ref", "-q", "--short", "HEAD",
+                                         check=False) == self.branch(st.plan):
+            gitx.git(self.wt, "checkout", "-q", "--detach")
         gitx.git(self.root, "branch", "-D", self.branch(st.plan), check=False)
         self.ledger.add("merged", plan=st.plan, sha=gitx.sha(self.root))
         self.history(st.plan, "merge", "ok")
@@ -886,21 +914,20 @@ class Driver:
     def do_publish(self, st: State) -> None:
         local = gitx.sha(self.root, self.main)
         remote = gitx.sha(self.root, f"{self.remote}/{self.main}")
-        if local != remote:
+        if remote is None or (local != remote and gitx.is_ancestor(self.root, remote, local)):   # только вперёд
             gitx.git(self.root, "push", self.remote, f"{self.main}:{self.main}")
             self.log(f"{self.main} опубликован в {self.remote}")
             for rec in self.ledger.all("merged"):
                 ref = f"{self.remote}/{self.branch(rec['plan'])}"
                 if gitx.sha(self.root, ref) and gitx.is_ancestor(self.root, ref, self.main):
                     gitx.git(self.root, "push", self.remote, "--delete", self.branch(rec["plan"]), check=False)
-        pushed = {r["tag"] for r in self.ledger.all("tag_pushed")}
-        for m in self.cfg.milestones:
-            tag = f"{m.id}-done"
-            if tag not in pushed and gitx.tag_exists(self.root, tag) and self.ledger.last("milestone_done",
-                                                                                         milestone=m.id):
-                gitx.git(self.root, "push", self.remote, f"refs/tags/{tag}")
-                self.ledger.add("tag_pushed", tag=tag)
-                self.log(f"тег {tag} опубликован")
+        if self.remote_tags is None:
+            self.fetch_remote_tags()
+        for tag in self.unpublished_tags():
+            gitx.git(self.root, "push", self.remote, f"refs/tags/{tag}")
+            self.remote_tags.add(tag)
+            self.ledger.add("tag_pushed", tag=tag)
+            self.log(f"тег {tag} опубликован")
         self.history(st.plan or st.milestone, "publish", "ok")
 
     def do_tag(self, st: State) -> None:
